@@ -335,9 +335,12 @@ const {
 } = useVoiceAgent({
   agent: "MyAgent", // Required: Durable Object class name
   name: "default", // Instance name (default: "default")
-  host: window.location.host // Host to connect to
+  host: window.location.host, // Host to connect to
+  enabled: true // Set false to delay connecting until prerequisites are ready
 });
 ```
+
+Use `enabled: false` when the app must wait for async connection prerequisites, such as a user-scoped capability token. While disabled, the hook does not create or connect a `VoiceClient`, returns the idle/disconnected state, and action callbacks such as `startCall()`, `sendText()`, and `sendJSON()` are safe no-ops. When `enabled` changes to `true`, the hook connects with the current options. The first enable is treated as an initial connection, so `onReconnect` only fires for later connection identity changes while the hook remains enabled.
 
 #### Tuning Options
 

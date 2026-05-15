@@ -43,6 +43,18 @@ export async function* iterateText(source: TextSource): AsyncGenerator<string> {
     return;
   }
 
+  // --- Custom AsyncIterable<string> ---
+  // AI SDK textStream is a ReadableStream with its own async iterator that
+  // yields string deltas. Prefer that custom iterator before the generic
+  // ReadableStream parser, while still letting native ReadableStream async
+  // iteration fall through to the stream-specific branches below.
+  if (hasCustomAsyncIterator(source)) {
+    for await (const chunk of source) {
+      if (typeof chunk === "string" && chunk) yield chunk;
+    }
+    return;
+  }
+
   // --- ReadableStream ---
   if (source instanceof ReadableStream) {
     const reader = (source as ReadableStream<string | Uint8Array>).getReader();
@@ -97,6 +109,26 @@ export async function* iterateText(source: TextSource): AsyncGenerator<string> {
   }
 }
 
+function hasCustomAsyncIterator(
+  source: Exclude<TextSource, string>
+): source is AsyncIterable<string> {
+  const iterator = (source as Partial<AsyncIterable<string>>)[
+    Symbol.asyncIterator
+  ];
+
+  if (typeof iterator !== "function") return false;
+
+  if (!(source instanceof ReadableStream)) return true;
+
+  return (
+    Object.prototype.hasOwnProperty.call(source, Symbol.asyncIterator) ||
+    iterator !==
+      (ReadableStream.prototype as Partial<AsyncIterable<unknown>>)[
+        Symbol.asyncIterator
+      ]
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Internal: NDJSON / SSE stream parser
 // ---------------------------------------------------------------------------
@@ -145,8 +177,8 @@ function parseLine(line: string): Record<string, unknown> | "DONE" | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
 
-  if (trimmed.startsWith("data: ")) {
-    const json = trimmed.slice(6).trim();
+  if (trimmed.startsWith("data:")) {
+    const json = trimmed.slice(5).trim();
     if (json === "[DONE]") return "DONE";
     try {
       return JSON.parse(json) as Record<string, unknown>;
@@ -156,5 +188,22 @@ function parseLine(line: string): Record<string, unknown> | "DONE" | null {
     }
   }
 
-  return null;
+  if (trimmed === "[DONE]") return "DONE";
+
+  // Ignore SSE metadata/comment lines. Only `data:` carries payload.
+  if (
+    trimmed.startsWith(":") ||
+    trimmed.startsWith("event:") ||
+    trimmed.startsWith("id:") ||
+    trimmed.startsWith("retry:")
+  ) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    console.warn("[voice] Skipping malformed NDJSON line:", trimmed);
+    return null;
+  }
 }

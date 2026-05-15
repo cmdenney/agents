@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { getServerByName } from "partyserver";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { UIMessage } from "ai";
 import type {
   ThinkTestAgent,
@@ -170,6 +170,25 @@ describe("Think — core", () => {
     const textParts = assistantMsg.parts.filter((p) => p.type === "text");
     const fullText = textParts.map((p) => p.text ?? "").join("");
     expect(fullText).toBe("Custom response text");
+  });
+
+  it("should ignore runtime tools passed to chat()", async () => {
+    const agent = await freshAgent("chat-ignore-runtime-tools");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const result = await agent.testChatWithIgnoredRuntimeTools("Hello");
+      expect(result.done).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("chat() no longer accepts options.tools")
+      );
+    } finally {
+      warn.mockRestore();
+    }
+
+    const turnLog = await agent.getBeforeTurnLog();
+    expect(turnLog).toHaveLength(1);
+    expect(turnLog[0].toolNames).not.toContain("ignoredRuntimeTool");
   });
 
   it("should forward turn telemetry to the AI SDK", async () => {
@@ -476,8 +495,7 @@ describe("Think — context blocks", () => {
     // System prompt assembly should fall back to getSystemPrompt().
     const systemPrompt = await agent.getAssembledSystemPrompt();
 
-    // Default getSystemPrompt() returns "You are a helpful assistant."
-    expect(systemPrompt).toBe("You are a helpful assistant.");
+    expect(systemPrompt).toContain("You are a careful, capable assistant");
   });
 });
 
@@ -819,7 +837,7 @@ describe("Think — row size enforcement", () => {
     const toolPart = result.parts[0] as Record<string, unknown>;
     const output = toolPart.output as string;
 
-    expect(output).toContain("too large to persist");
+    expect(output).toContain("[truncated");
     expect(output.length).toBeLessThan(hugeOutput.length);
   });
 
@@ -844,6 +862,107 @@ describe("Think — row size enforcement", () => {
 // ── Model message conversion ─────────────────────────────────────
 
 describe("Think — model message conversion", () => {
+  it("replays truncated workspace text read outputs as text", async () => {
+    const agent = await freshAgent("model-conversion-truncated-read");
+    const largeContent = "read-output ".repeat(100);
+
+    await agent.persistTestMessage({
+      id: "u-read-text",
+      role: "user",
+      parts: [{ type: "text", text: "Read /large.txt" }]
+    });
+    await agent.persistTestMessage({
+      id: "a-read-text",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-read",
+          toolCallId: "tc-read-text",
+          state: "output-available",
+          input: { path: "/large.txt" },
+          output: {
+            path: "/large.txt",
+            content: largeContent,
+            totalLines: 1
+          }
+        } as UIMessage["parts"][number]
+      ]
+    });
+    for (let i = 0; i < 4; i++) {
+      await agent.persistTestMessage({
+        id: `recent-${i}`,
+        role: "user",
+        parts: [{ type: "text", text: `recent ${i}` }]
+      });
+    }
+
+    const result = await agent.testChat("follow up");
+
+    expect(result.error).toBeUndefined();
+    const messagesJson = await agent.getLastBeforeTurnMessagesJson();
+    expect(messagesJson).not.toBeNull();
+    const messages = JSON.parse(messagesJson!) as Array<{
+      role: string;
+      content?: Array<{
+        output?: {
+          type: string;
+          value?: string;
+        };
+      }>;
+    }>;
+    const toolOutput = messages
+      .find((message) => message.role === "tool")
+      ?.content?.find((part) => part.output?.type === "text")?.output;
+
+    expect(toolOutput?.value).toContain("[truncated");
+    expect(toolOutput?.value).toContain("read-output");
+  });
+
+  it("replays legacy raw-string workspace read outputs as text", async () => {
+    const agent = await freshAgent("model-conversion-string-read");
+    const legacyOutput =
+      "This read output was truncated by an older SDK version.";
+
+    await agent.persistTestMessage({
+      id: "u-read-legacy",
+      role: "user",
+      parts: [{ type: "text", text: "Read /legacy.txt" }]
+    });
+    await agent.persistTestMessage({
+      id: "a-read-legacy",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-read",
+          toolCallId: "tc-read-legacy",
+          state: "output-available",
+          input: { path: "/legacy.txt" },
+          output: legacyOutput
+        } as UIMessage["parts"][number]
+      ]
+    });
+
+    const result = await agent.testChat("follow up");
+
+    expect(result.error).toBeUndefined();
+    const messagesJson = await agent.getLastBeforeTurnMessagesJson();
+    expect(messagesJson).not.toBeNull();
+    const messages = JSON.parse(messagesJson!) as Array<{
+      role: string;
+      content?: Array<{
+        output?: {
+          type: string;
+          value?: string;
+        };
+      }>;
+    }>;
+    const toolOutput = messages
+      .find((message) => message.role === "tool")
+      ?.content?.find((part) => part.output?.type === "text")?.output;
+
+    expect(toolOutput?.value).toBe(legacyOutput);
+  });
+
   it("rehydrates compact workspace image read outputs during replay", async () => {
     const agent = await freshAgent("model-conversion-image-read");
     const imageBytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -896,6 +1015,47 @@ describe("Think — model message conversion", () => {
       data: "iVBORw0KGgo=",
       mediaType: "image/png"
     });
+  });
+});
+
+// ── tool-call preservation (no default pruning) ─────────────────
+
+describe("Think — tool call preservation", () => {
+  it("preserves earlier client-side tool results across turns", async () => {
+    // Regression for cloudflare/agents#1455. Think no longer applies
+    // `pruneMessages` by default, so client-side tool outputs (whose
+    // user choices live in the assistant tool-result part) survive
+    // follow-up turns and reach the model. Subclasses that want the
+    // old aggressive pruning can apply it themselves in `beforeTurn`.
+    const agent = await freshAgent("preserve-client-tools");
+    for (let i = 0; i < 3; i++) {
+      await agent.persistTestMessage({
+        id: `u-${i}`,
+        role: "user",
+        parts: [{ type: "text", text: `question ${i}` }]
+      });
+      await agent.persistTestMessage({
+        id: `a-${i}`,
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-clientChoice",
+            toolCallId: `tc-${i}`,
+            state: "output-available",
+            input: { question: `q${i}` },
+            output: `user-choice-${i}`
+          } as UIMessage["parts"][number]
+        ]
+      });
+    }
+
+    await agent.testChat("follow up");
+
+    const json = await agent.getLastBeforeTurnMessagesJson();
+    expect(json).not.toBeNull();
+    expect(json).toContain("user-choice-0");
+    expect(json).toContain("user-choice-1");
+    expect(json).toContain("user-choice-2");
   });
 });
 
@@ -1283,6 +1443,33 @@ describe("Think — chatRecovery", () => {
     expect(fibers).toHaveLength(0);
   });
 
+  it("stash() is callable during a durable chat() turn", async () => {
+    const agent = await freshRecoveryAgent("stash-chat");
+
+    await agent.setStashData({ responseId: "resp-chat", provider: "test" });
+    await agent.testChat("Hello via durable chat");
+
+    const stashResult = await agent.getStashResult();
+    expect(stashResult).not.toBeNull();
+    expect(stashResult!.success).toBe(true);
+
+    const fibers = await agent.getActiveFibers();
+    expect(fibers).toHaveLength(0);
+  });
+
+  it("chat() records stream chunks for recovery lookup", async () => {
+    const agent = await freshRecoveryAgent("chat-stream-metadata");
+
+    const result = await agent.testChat("Record the stream");
+    expect(result.done).toBe(true);
+
+    const snapshot = await agent.getLatestStreamSnapshot();
+    expect(snapshot).not.toBeNull();
+    expect(snapshot!.status).toBe("completed");
+    expect(snapshot!.chunkCount).toBeGreaterThan(0);
+    expect(snapshot!.text).toBe("Continued response.");
+  });
+
   it("saveMessages with recovery wraps in fiber and cleans up", async () => {
     const agent = await freshRecoveryAgent("save-fiber");
 
@@ -1415,6 +1602,105 @@ describe("Think — onChatRecovery", () => {
     await agent.triggerFiberRecovery();
 
     expect(await agent.getTurnCallCount()).toBe(0);
+  });
+
+  it("does not continue a recovered chat fiber whose stream already completed", async () => {
+    const agent = await freshRecoveryAgent("completed-stream-recovery");
+
+    await agent.insertInterruptedStream(
+      "stream-completed",
+      "req-completed",
+      [
+        {
+          body: JSON.stringify({
+            type: "start",
+            messageId: "a-completed"
+          }),
+          index: 0
+        },
+        { body: JSON.stringify({ type: "text-start" }), index: 1 },
+        {
+          body: JSON.stringify({
+            type: "text-delta",
+            delta: "Already done"
+          }),
+          index: 2
+        },
+        { body: JSON.stringify({ type: "text-end" }), index: 3 },
+        { body: JSON.stringify({ type: "finish" }), index: 4 }
+      ],
+      "completed"
+    );
+    await agent.insertInterruptedFiber("__cf_internal_chat_turn:req-completed");
+
+    await agent.triggerFiberRecovery();
+
+    expect(await agent.getTurnCallCount()).toBe(0);
+    expect(await agent.getScheduledChatRecoveryCountForTest()).toBe(0);
+
+    const messages = (await agent.getStoredMessages()) as UIMessage[];
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe("assistant");
+    expect(
+      messages[0].parts
+        .filter((part): part is { type: "text"; text: string } => {
+          return part.type === "text" && "text" in part;
+        })
+        .map((part) => part.text)
+        .join("")
+    ).toBe("Already done");
+  });
+
+  it("does not duplicate an already-persisted completed stream on recovery", async () => {
+    const agent = await freshRecoveryAgent("completed-stream-existing-message");
+
+    await agent.persistTestMessage({
+      id: "a-existing-completed",
+      role: "assistant",
+      parts: [{ type: "text", text: "Already persisted" }]
+    });
+    await agent.insertInterruptedStream(
+      "stream-existing-completed",
+      "req-existing-completed",
+      [
+        {
+          body: JSON.stringify({
+            type: "start",
+            messageId: "a-existing-completed"
+          }),
+          index: 0
+        },
+        { body: JSON.stringify({ type: "text-start" }), index: 1 },
+        {
+          body: JSON.stringify({
+            type: "text-delta",
+            delta: "Already persisted"
+          }),
+          index: 2
+        },
+        { body: JSON.stringify({ type: "text-end" }), index: 3 },
+        { body: JSON.stringify({ type: "finish" }), index: 4 }
+      ],
+      "completed"
+    );
+    await agent.insertInterruptedFiber(
+      "__cf_internal_chat_turn:req-existing-completed"
+    );
+
+    await agent.triggerFiberRecovery();
+
+    const messages = (await agent.getStoredMessages()) as UIMessage[];
+    expect(messages).toHaveLength(1);
+    expect(messages[0].id).toBe("a-existing-completed");
+    expect(messages[0].role).toBe("assistant");
+    expect(
+      messages[0].parts
+        .filter((part): part is { type: "text"; text: string } => {
+          return part.type === "text" && "text" in part;
+        })
+        .map((part) => part.text)
+        .join("")
+    ).toBe("Already persisted");
   });
 
   it("{ persist: false, continue: false } skips both", async () => {

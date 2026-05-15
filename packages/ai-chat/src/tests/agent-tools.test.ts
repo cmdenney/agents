@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import type {
   AgentToolEventMessage,
+  AgentToolLifecycleResult,
+  AgentToolRunInfo,
   AgentToolRunInspection,
   AgentToolStoredChunk,
   RunAgentToolResult
@@ -33,6 +35,87 @@ type ParentStub = DurableObjectStub & {
     runId?: string
   ): Promise<RunAgentToolResult>;
   getEventsForTest(): Promise<AgentToolEventMessage[]>;
+  getFinishesForTest(): Promise<
+    { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[]
+  >;
+  reconcileCompletedChildForTest(
+    input: {
+      prompt: string;
+      delayMs?: number;
+      chunkDelayMs?: number;
+      structured?: boolean;
+      streamError?: string;
+    },
+    runId?: string
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+    inspection: AgentToolRunInspection;
+  }>;
+  reconcileRunningChildForTest(
+    input: {
+      prompt: string;
+      delayMs?: number;
+      chunkDelayMs?: number;
+      structured?: boolean;
+      streamError?: string;
+    },
+    runId?: string
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+  }>;
+  reconcileMissingChildForTest(runId?: string): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+  }>;
+  reconcileCompletedChildWithDeferredFinishForTest(
+    input: {
+      prompt: string;
+      delayMs?: number;
+      chunkDelayMs?: number;
+      structured?: boolean;
+      streamError?: string;
+    },
+    runId?: string
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+    finishesBeforeDrain: number;
+    lifecycleOrder: string[];
+  }>;
+  reconcileCompletedChildWithFailedStartupForTest(
+    input: {
+      prompt: string;
+      delayMs?: number;
+      chunkDelayMs?: number;
+      structured?: boolean;
+      streamError?: string;
+    },
+    runId?: string
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+    deferredHookCount: number;
+    lifecycleOrder: string[];
+  }>;
+  reconcileCompletedChildWithReplayFailureForTest(
+    input: {
+      prompt: string;
+      delayMs?: number;
+      chunkDelayMs?: number;
+      structured?: boolean;
+      streamError?: string;
+    },
+    runId?: string
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+  }>;
+  reconcileTwoCompletedChildrenWithThrowingFinishForTest(): Promise<{
+    finishes: { run: AgentToolRunInfo; result: AgentToolLifecycleResult }[];
+    lifecycleOrder: string[];
+  }>;
   inspectChild(runId: string): Promise<AgentToolRunInspection | null>;
   getChildChunks(
     runId: string,
@@ -119,6 +202,202 @@ describe("AIChatAgent as an agent-tool child", () => {
 
     const laterChunks = await parent.getChildChunks(runId, 0);
     expect(laterChunks.every((chunk) => chunk.sequence > 0)).toBe(true);
+  });
+
+  it("finalizes lifecycle hooks and terminal events during parent recovery reconciliation", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes, inspection } =
+      await parent.reconcileCompletedChildForTest(
+        { prompt: "recover completed child" },
+        runId
+      );
+
+    expect(inspection).toMatchObject({
+      runId,
+      status: "completed",
+      summary: "AIChat child handled: recover completed child",
+      output: "AIChat child handled: recover completed child"
+    });
+    expect(finishes).toEqual([
+      {
+        run: expect.objectContaining({
+          runId,
+          parentToolCallId: "test-tool-call",
+          agentType: "AIChatAgentToolChild",
+          status: "completed",
+          inputPreview: "recover completed child",
+          display: { name: "test child" }
+        }),
+        result: expect.objectContaining({
+          status: "completed",
+          summary: "AIChat child handled: recover completed child"
+        })
+      }
+    ]);
+    expect(events.map((event) => event.event.kind)).toContain("finished");
+    expect(events.at(-1)).toMatchObject({
+      parentToolCallId: "test-tool-call",
+      event: {
+        kind: "finished",
+        runId,
+        summary: "AIChat child handled: recover completed child"
+      }
+    });
+  });
+
+  it("marks still-running recovered children interrupted and emits lifecycle events", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes } = await parent.reconcileRunningChildForTest(
+      { prompt: "still running child" },
+      runId
+    );
+
+    expect(finishes).toEqual([
+      {
+        run: expect.objectContaining({
+          runId,
+          parentToolCallId: "test-tool-call",
+          agentType: "AIChatAgentToolChild",
+          status: "interrupted",
+          inputPreview: "still running child"
+        }),
+        result: expect.objectContaining({
+          status: "interrupted",
+          error:
+            "Agent tool run was still running, but live-tail reattachment is not supported in this runtime."
+        })
+      }
+    ]);
+    expect(events.at(-1)).toMatchObject({
+      parentToolCallId: "test-tool-call",
+      event: {
+        kind: "interrupted",
+        runId,
+        error:
+          "Agent tool run was still running, but live-tail reattachment is not supported in this runtime."
+      }
+    });
+  });
+
+  it("marks uninspectable recovered children interrupted and emits lifecycle events", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes } =
+      await parent.reconcileMissingChildForTest(runId);
+
+    expect(finishes).toEqual([
+      {
+        run: expect.objectContaining({
+          runId,
+          parentToolCallId: "test-tool-call",
+          agentType: "MissingAgentToolChild",
+          status: "interrupted",
+          inputPreview: "missing child"
+        }),
+        result: expect.objectContaining({
+          status: "interrupted",
+          error: "Agent tool run could not be inspected during parent recovery."
+        })
+      }
+    ]);
+    expect(events.at(-1)).toMatchObject({
+      parentToolCallId: "test-tool-call",
+      event: {
+        kind: "interrupted",
+        runId,
+        error: "Agent tool run could not be inspected during parent recovery."
+      }
+    });
+  });
+
+  it("defers recovered finish hooks until after startup work", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes, finishesBeforeDrain, lifecycleOrder } =
+      await parent.reconcileCompletedChildWithDeferredFinishForTest(
+        { prompt: "deferred finish child" },
+        runId
+      );
+
+    expect(finishesBeforeDrain).toBe(0);
+    expect(events.at(-1)).toMatchObject({
+      event: { kind: "finished", runId }
+    });
+    expect(finishes).toHaveLength(1);
+    expect(lifecycleOrder).toEqual(["after-on-start", `finish:${runId}`]);
+  });
+
+  it("skips recovered finish hooks when startup fails after internal recovery", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes, deferredHookCount, lifecycleOrder } =
+      await parent.reconcileCompletedChildWithFailedStartupForTest(
+        { prompt: "failed startup child" },
+        runId
+      );
+
+    expect(deferredHookCount).toBe(1);
+    expect(finishes).toHaveLength(0);
+    expect(lifecycleOrder).toEqual(["on-start-error"]);
+    expect(events.at(-1)).toMatchObject({
+      event: {
+        kind: "finished",
+        runId,
+        summary: "AIChat child handled: failed startup child"
+      }
+    });
+  });
+
+  it("still finalizes recovery when stored chunk replay fails", async () => {
+    const parent = await getParent();
+    const runId = crypto.randomUUID();
+
+    const { events, finishes } =
+      await parent.reconcileCompletedChildWithReplayFailureForTest(
+        { prompt: "replay failure child" },
+        runId
+      );
+
+    expect(finishes).toEqual([
+      {
+        run: expect.objectContaining({
+          runId,
+          status: "completed",
+          inputPreview: "replay failure child"
+        }),
+        result: expect.objectContaining({
+          status: "completed",
+          summary: "AIChat child handled: replay failure child"
+        })
+      }
+    ]);
+    expect(events.map((event) => event.event.kind)).toEqual(["finished"]);
+    expect(events.at(-1)).toMatchObject({
+      event: {
+        kind: "finished",
+        runId,
+        summary: "AIChat child handled: replay failure child"
+      }
+    });
+  });
+
+  it("continues draining recovered finish hooks when one hook throws", async () => {
+    const parent = await getParent();
+
+    const { finishes, lifecycleOrder } =
+      await parent.reconcileTwoCompletedChildrenWithThrowingFinishForTest();
+
+    expect(finishes).toHaveLength(2);
+    expect(lifecycleOrder).toEqual(
+      finishes.map(({ run }) => `finish:${run.runId}`)
+    );
   });
 
   it("returns the retained parent registry result without re-running the child", async () => {

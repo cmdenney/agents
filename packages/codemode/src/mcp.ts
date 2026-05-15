@@ -6,6 +6,7 @@ import {
   generateTypesFromJsonSchema,
   type JsonSchemaToolDescriptors
 } from "./json-schema-types";
+import { normalizeCode } from "./normalize";
 import { sanitizeToolName } from "./utils";
 import type { Executor } from "./executor";
 
@@ -16,6 +17,9 @@ import type { JSONSchema7 } from "json-schema";
 const CHARS_PER_TOKEN = 4;
 const MAX_TOKENS = 6000;
 const MAX_CHARS = MAX_TOKENS * CHARS_PER_TOKEN;
+const TRUNCATION_MARKER = "--- TRUNCATED ---";
+const TRUNCATION_FOOTER_PREFIX = `\n\n${TRUNCATION_MARKER}\nResponse was ~`;
+const MAX_SANDBOX_TRUNCATED_CHARS = MAX_CHARS + 512;
 
 function truncateResponse(content: unknown): string {
   const text =
@@ -30,7 +34,18 @@ function truncateResponse(content: unknown): string {
   const truncated = text.slice(0, MAX_CHARS);
   const estimatedTokens = Math.ceil(text.length / CHARS_PER_TOKEN);
 
-  return `${truncated}\n\n--- TRUNCATED ---\nResponse was ~${estimatedTokens.toLocaleString()} tokens (limit: ${MAX_TOKENS.toLocaleString()}). Use more specific queries to reduce response size.`;
+  return `${truncated}\n\n${TRUNCATION_MARKER}\nResponse was ~${estimatedTokens.toLocaleString()} tokens (limit: ${MAX_TOKENS.toLocaleString()}). Use more specific queries to reduce response size.`;
+}
+
+function sandboxResponseText(content: unknown): string {
+  if (
+    typeof content === "string" &&
+    content.length <= MAX_SANDBOX_TRUNCATED_CHARS &&
+    content.slice(MAX_CHARS).startsWith(TRUNCATION_FOOTER_PREFIX)
+  ) {
+    return content;
+  }
+  return truncateResponse(content);
 }
 
 function formatError(error: unknown): string {
@@ -247,48 +262,6 @@ export interface OpenApiMcpServerOptions {
   description?: string;
 }
 
-/**
- * Resolve internal $ref pointers in a JSON object against the root document.
- * Only handles `#/` internal refs. External file refs are left as-is.
- */
-function resolveRefs(
-  obj: unknown,
-  root: Record<string, unknown>,
-  seen = new Set<string>()
-): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj !== "object") return obj;
-  if (Array.isArray(obj))
-    return obj.map((item) => resolveRefs(item, root, seen));
-
-  const record = obj as Record<string, unknown>;
-
-  if ("$ref" in record && typeof record.$ref === "string") {
-    const ref = record.$ref;
-    if (seen.has(ref)) return { $circular: ref };
-    if (!ref.startsWith("#/")) return record;
-    seen.add(ref);
-
-    const parts = ref
-      .slice(2)
-      .split("/")
-      .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
-    let resolved: unknown = root;
-    for (const part of parts) {
-      resolved = (resolved as Record<string, unknown>)?.[part];
-    }
-    const result = resolveRefs(resolved, root, seen);
-    seen.delete(ref);
-    return result;
-  }
-
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    result[key] = resolveRefs(value, root, seen);
-  }
-  return result;
-}
-
 const SPEC_TYPES = `
 // OpenAPI 3.x spec with $refs resolved inline.
 // The spec object follows the standard OpenAPI 3.x structure.
@@ -340,7 +313,9 @@ interface OpenApiSpec {
   components?: Record<string, unknown>;
   tags?: Array<{ name: string; description?: string }>;
 }
+`;
 
+const SEARCH_TYPES = `${SPEC_TYPES}
 declare const codemode: {
   spec(): Promise<OpenApiSpec>;
 };
@@ -356,10 +331,71 @@ interface RequestOptions {
   rawBody?: boolean;
 }
 
+${SPEC_TYPES}
+
 declare const codemode: {
+  spec(): Promise<OpenApiSpec>;
   request(options: RequestOptions): Promise<unknown>;
 };
 `;
+
+function createOpenApiSandboxCode(
+  code: string,
+  spec: Record<string, unknown>,
+  includeRequest: boolean
+): string {
+  const normalized = normalizeCode(code);
+  const specJson = JSON.stringify(spec).replace(/</g, "\\u003c");
+  const requestFn = includeRequest
+    ? `request: async (options) => await __openapiHost.request(options)`
+    : "";
+
+  return `async () => {
+const __rawSpec = ${specJson};
+const __refCache = new Map();
+const __cloneResolvedRef = (value) => structuredClone(value);
+const __resolveRefs = (obj, root, seen = new Set()) => {
+  if (obj === null || obj === undefined) return obj;
+  if (typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj.map((item) => __resolveRefs(item, root, seen));
+
+  if (Object.prototype.hasOwnProperty.call(obj, "$ref") && typeof obj.$ref === "string") {
+    const ref = obj.$ref;
+    if (seen.has(ref)) return { $circular: ref };
+    if (!ref.startsWith("#/")) return obj;
+    if (__refCache.has(ref)) return __cloneResolvedRef(__refCache.get(ref));
+    seen.add(ref);
+
+    const parts = ref
+      .slice(2)
+      .split("/")
+      .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+    let resolved = root;
+    for (const part of parts) resolved = resolved?.[part];
+    const result = __resolveRefs(resolved, root, seen);
+    seen.delete(ref);
+    __refCache.set(ref, result);
+    return __cloneResolvedRef(result);
+  }
+
+  const result = {};
+  for (const [key, value] of Object.entries(obj)) result[key] = __resolveRefs(value, root, seen);
+  return result;
+};
+let __resolvedSpec;
+const __truncateResponse = (content) => {
+  const text = typeof content === "string" ? content : (JSON.stringify(content, null, 2) ?? "undefined");
+  if (text.length <= ${MAX_CHARS}) return text;
+  const truncated = text.slice(0, ${MAX_CHARS});
+  const estimatedTokens = Math.ceil(text.length / ${CHARS_PER_TOKEN});
+  return truncated + "\\n\\n${TRUNCATION_MARKER}\\nResponse was ~" + estimatedTokens.toLocaleString() + " tokens (limit: ${MAX_TOKENS.toLocaleString()}). Use more specific queries to reduce response size.";
+};
+const codemode = {
+  spec: async () => (__resolvedSpec ??= __resolveRefs(__rawSpec, __rawSpec))${requestFn ? `,\n  ${requestFn}` : ""}
+};
+return __truncateResponse(await (${normalized})());
+}`;
+}
 
 /**
  * Create an MCP server with search + execute tools from an OpenAPI spec.
@@ -377,7 +413,7 @@ export function openApiMcpServer(options: OpenApiMcpServerOptions): McpServer {
     description
   } = options;
 
-  const resolved = resolveRefs(options.spec, options.spec);
+  const spec = options.spec;
 
   const server = new McpServer({ name, version });
 
@@ -385,10 +421,10 @@ export function openApiMcpServer(options: OpenApiMcpServerOptions): McpServer {
   server.registerTool(
     "search",
     {
-      description: `Search the OpenAPI spec. All $refs are pre-resolved inline.
+      description: `Search the OpenAPI spec. codemode.spec() returns $refs resolved inline.
 
 Types:
-${SPEC_TYPES}
+${SEARCH_TYPES}
 
 Your code must be an async arrow function that returns the result.
 
@@ -421,9 +457,10 @@ async () => {
     },
     async ({ code }) => {
       try {
-        const result = await executor.execute(code, [
-          { name: "codemode", fns: { spec: async () => resolved } }
-        ]);
+        const result = await executor.execute(
+          createOpenApiSandboxCode(code, spec, false),
+          []
+        );
         if (result.error) {
           return {
             content: [
@@ -434,7 +471,7 @@ async () => {
         }
         return {
           content: [
-            { type: "text" as const, text: truncateResponse(result.result) }
+            { type: "text" as const, text: sandboxResponseText(result.result) }
           ]
         };
       } catch (error) {
@@ -471,14 +508,17 @@ async () => {
     },
     async ({ code }) => {
       try {
-        const result = await executor.execute(code, [
-          {
-            name: "codemode",
-            fns: {
-              request: (args: unknown) => requestFn(args as RequestOptions)
+        const result = await executor.execute(
+          createOpenApiSandboxCode(code, spec, true),
+          [
+            {
+              name: "__openapiHost",
+              fns: {
+                request: (args: unknown) => requestFn(args as RequestOptions)
+              }
             }
-          }
-        ]);
+          ]
+        );
         if (result.error) {
           return {
             content: [
@@ -489,7 +529,7 @@ async () => {
         }
         return {
           content: [
-            { type: "text" as const, text: truncateResponse(result.result) }
+            { type: "text" as const, text: sandboxResponseText(result.result) }
           ]
         };
       } catch (error) {

@@ -39,7 +39,6 @@ import {
 } from "agents/chat";
 import { ResumableStream } from "agents/chat";
 import {
-  createToolsFromClientSchemas,
   ContinuationState,
   AbortRegistry,
   type ContinuationConnection,
@@ -66,6 +65,23 @@ export type {
   SaveMessagesOptions,
   SaveMessagesResult
 } from "agents/chat";
+
+function sendIfOpen(connection: Connection, message: string): boolean {
+  try {
+    connection.send(message);
+    return true;
+  } catch (error) {
+    if (isWebSocketClosedSendError(error)) return false;
+    throw error;
+  }
+}
+
+function isWebSocketClosedSendError(error: unknown): boolean {
+  return (
+    error instanceof TypeError &&
+    error.message.includes("WebSocket send() after close")
+  );
+}
 
 export type ChatMessage = UIMessage;
 
@@ -827,7 +843,8 @@ export class AIChatAgent<
               this._continuation.activeConnectionId !== null &&
               this._continuation.activeConnectionId !== connection.id
             ) {
-              connection.send(
+              sendIfOpen(
+                connection,
                 JSON.stringify({
                   type: MessageType.CF_AGENT_STREAM_RESUME_NONE
                 })
@@ -844,7 +861,8 @@ export class AIChatAgent<
               connection
             );
           } else {
-            connection.send(
+            sendIfOpen(
+              connection,
               JSON.stringify({
                 type: MessageType.CF_AGENT_STREAM_RESUME_NONE
               })
@@ -881,7 +899,8 @@ export class AIChatAgent<
               data.id
             )
           ) {
-            connection.send(
+            sendIfOpen(
+              connection,
               JSON.stringify({
                 body: "",
                 done: true,
@@ -1101,17 +1120,19 @@ export class AIChatAgent<
       return;
     }
 
-    // Add connection to pending set - they'll be excluded from live broadcasts
-    // until they send ACK to receive the full stream replay
-    this._pendingResumeConnections.add(connection.id);
-
     // Notify client - they will send ACK when ready
-    connection.send(
+    const sent = sendIfOpen(
+      connection,
       JSON.stringify({
         type: MessageType.CF_AGENT_STREAM_RESUMING,
         id: this._resumableStream.activeRequestId
       })
     );
+    if (sent) {
+      // Add connection to pending set - they'll be excluded from live broadcasts
+      // until they send ACK to receive the full stream replay
+      this._pendingResumeConnections.add(connection.id);
+    }
   }
 
   // ── Delegate methods for backward compatibility with tests ─────────
@@ -2080,9 +2101,9 @@ export class AIChatAgent<
    */
   async onChatMessage(
     // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
-    onFinish: StreamTextOnFinishCallback<ToolSet>,
+    _onFinish: StreamTextOnFinishCallback<ToolSet>,
     // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
-    options?: OnChatMessageOptions
+    _options?: OnChatMessageOptions
   ): Promise<Response | undefined> {
     throw new Error(
       "received a chat message, override onChatMessage and return a Response to send to the client"
@@ -3686,9 +3707,14 @@ export class AIChatAgent<
             //   state "streaming" (interrupted mid-generation). Parts with
             //   state "done" or no state create new blocks as usual (e.g.
             //   tool auto-continuation).
-            // - reasoning-start: always suppressed when an existing
-            //   reasoning part exists — re-reasoning during continuation
-            //   appends to the same block rather than creating a new one.
+            // - reasoning-start: suppressed when resuming an interrupted
+            //   assistant turn (an existing reasoning part is still streaming,
+            //   or the message has progressed to a still-streaming text part).
+            //   Completed reasoning blocks from earlier tool-continuation steps
+            //   must not swallow new continuation reasoning, otherwise the
+            //   streamed reasoning block disappears when the final persisted
+            //   message replaces the live stream.
+            let skipServerApply = false;
             if (continuation) {
               if (!continuationTextResumed && data.type === "text-start") {
                 for (let k = message.parts.length - 1; k >= 0; k--) {
@@ -3710,12 +3736,32 @@ export class AIChatAgent<
                 data.type === "reasoning-start"
               ) {
                 for (let k = message.parts.length - 1; k >= 0; k--) {
-                  if (message.parts[k].type === "reasoning") {
-                    continuationReasoningResumed = true;
+                  const part = message.parts[k];
+                  if (part.type === "text") {
+                    if (
+                      "state" in part &&
+                      (part as { state: string }).state === "streaming"
+                    ) {
+                      continuationReasoningResumed = true;
+                    }
+                    break;
+                  }
+                  if (part.type === "reasoning") {
+                    if (
+                      "state" in part &&
+                      (part as { state: string }).state === "streaming"
+                    ) {
+                      continuationReasoningResumed = true;
+                    }
                     break;
                   }
                 }
-                if (continuationReasoningResumed) continue;
+                // For interrupted continuations, keep appending to the cloned
+                // reasoning part but still forward reasoning-start to the
+                // client. AI SDK v6 requires reasoning-start before any
+                // reasoning-delta in the stream processor's active-part
+                // registry.
+                skipServerApply = continuationReasoningResumed;
               }
             }
 
@@ -3748,7 +3794,9 @@ export class AIChatAgent<
             // Delegate message building to the shared parser.
             // It handles: text, reasoning, file, source, tool lifecycle,
             // step boundaries — all the part types needed for UIMessage.
-            const handled = applyChunkToParts(message.parts, data);
+            const handled = skipServerApply
+              ? true
+              : applyChunkToParts(message.parts, data);
 
             // When a tool enters approval-requested state, the stream is
             // paused waiting for user approval. Persist the streaming message

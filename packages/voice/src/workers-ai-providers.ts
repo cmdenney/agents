@@ -172,6 +172,7 @@ interface FluxEvent {
  */
 class FluxSession implements TranscriberSession {
   #onInterim: ((text: string) => void) | undefined;
+  #onSpeechStart: ((text?: string) => void) | undefined;
   #onUtterance: ((text: string) => void) | undefined;
 
   #ws: WebSocket | null = null;
@@ -179,6 +180,7 @@ class FluxSession implements TranscriberSession {
   #closed = false;
 
   #pendingChunks: ArrayBuffer[] = [];
+  #currentTranscript = "";
 
   constructor(
     ai: AiLike,
@@ -186,6 +188,7 @@ class FluxSession implements TranscriberSession {
     options?: TranscriberSessionOptions
   ) {
     this.#onInterim = options?.onInterim;
+    this.#onSpeechStart = options?.onSpeechStart;
     this.#onUtterance = options?.onUtterance;
     this.#connect(ai, config);
   }
@@ -287,27 +290,42 @@ class FluxSession implements TranscriberSession {
 
       switch (data.event) {
         case "StartOfTurn":
-          break;
-
-        case "Update":
+          this.#currentTranscript = "";
+          this.#onSpeechStart?.(transcript || undefined);
           if (transcript) {
+            this.#currentTranscript = transcript;
             this.#onInterim?.(transcript);
           }
           break;
 
-        case "EndOfTurn":
+        case "Update":
           if (transcript) {
-            this.#onUtterance?.(transcript);
+            this.#currentTranscript = transcript;
+            this.#onInterim?.(transcript);
           }
           break;
 
+        case "EndOfTurn": {
+          const finalTranscript = transcript || this.#currentTranscript;
+          this.#currentTranscript = "";
+          if (finalTranscript) {
+            this.#onUtterance?.(finalTranscript);
+          }
+          break;
+        }
+
         case "EagerEndOfTurn":
           if (transcript) {
+            this.#currentTranscript = transcript;
             this.#onInterim?.(transcript);
           }
           break;
 
         case "TurnResumed":
+          this.#currentTranscript = transcript;
+          if (transcript) {
+            this.#onInterim?.(transcript);
+          }
           break;
       }
     } catch {
@@ -541,6 +559,11 @@ class Nova3Session implements TranscriberSession {
       if (!data) return;
 
       if (data.type === "Results") {
+        // Defensive re-init: stale messages after abnormal teardown can observe
+        // this field as undefined in some runtime edge cases. Keep normal
+        // behavior unchanged while avoiding throws on late Results events.
+        if (!this.#finalizedSegments) this.#finalizedSegments = [];
+
         const transcript = data.channel?.alternatives?.[0]?.transcript ?? "";
 
         if (data.is_final && transcript) {
@@ -548,15 +571,18 @@ class Nova3Session implements TranscriberSession {
         }
 
         if (data.speech_final) {
-          const fullTranscript = this.#finalizedSegments.join(" ").trim();
+          const fullTranscript = (this.#finalizedSegments ?? [])
+            .join(" ")
+            .trim();
           this.#finalizedSegments = [];
           if (fullTranscript) {
             this.#onUtterance?.(fullTranscript);
           }
         } else if (!data.is_final && transcript) {
+          const finalizedSegments = this.#finalizedSegments ?? [];
           const display =
-            this.#finalizedSegments.length > 0
-              ? this.#finalizedSegments.join(" ") + " " + transcript
+            finalizedSegments.length > 0
+              ? finalizedSegments.join(" ") + " " + transcript
               : transcript;
           this.#onInterim?.(display);
         }

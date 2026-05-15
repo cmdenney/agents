@@ -1,6 +1,6 @@
 # Lifecycle Hooks
 
-Think owns the `streamText` call and provides hooks at each stage of the chat turn. Hooks fire on every turn regardless of entry path — WebSocket chat, sub-agent `chat()`, `saveMessages`, and auto-continuation after tool results.
+Think owns the `streamText` call and provides hooks at each stage of the chat turn. Hooks fire on every turn regardless of entry path — WebSocket chat, sub-agent `chat()`, `saveMessages()`, durable `submitMessages()` execution, `continueLastTurn()`, and auto-continuation after tool results.
 
 ## Hook Summary
 
@@ -106,7 +106,7 @@ beforeTurn(ctx: TurnContext): TurnConfig | void | Promise<TurnConfig | void>
 | Field          | Type                      | Description                                                              |
 | -------------- | ------------------------- | ------------------------------------------------------------------------ |
 | `system`       | `string`                  | Assembled system prompt (from context blocks or `getSystemPrompt()`)     |
-| `messages`     | `ModelMessage[]`          | Assembled model messages (truncated, pruned)                             |
+| `messages`     | `ModelMessage[]`          | Assembled model messages (truncated)                                     |
 | `tools`        | `ToolSet`                 | Merged tool set (workspace + getTools + session + MCP + client + caller) |
 | `model`        | `LanguageModel`           | The model from `getModel()`                                              |
 | `continuation` | `boolean`                 | Whether this is a continuation turn (auto-continue after tool result)    |
@@ -178,6 +178,38 @@ beforeTurn(ctx: TurnContext) {
   if (ctx.messages.length > 100) {
     return { maxSteps: 3 };
   }
+}
+```
+
+Prune older tool calls from the model context with the AI SDK's [`pruneMessages`](https://ai-sdk.dev/):
+
+```typescript
+import { pruneMessages } from "ai";
+
+beforeTurn(ctx: TurnContext) {
+  return {
+    messages: pruneMessages({
+      messages: ctx.messages,
+      toolCalls: "before-last-2-messages"
+    })
+  };
+}
+```
+
+Scope pruning per-tool with the array form so client-side tool results survive across turns:
+
+```typescript
+import { pruneMessages } from "ai";
+
+beforeTurn(ctx: TurnContext) {
+  return {
+    messages: pruneMessages({
+      messages: ctx.messages,
+      toolCalls: [
+        { type: "before-last-2-messages", tools: ["read_file", "search"] }
+      ]
+    })
+  };
 }
 ```
 
@@ -597,7 +629,7 @@ onChunk(ctx: ChunkContext) {
 
 Called after a chat turn completes and the assistant message has been persisted. The turn lock is released before this hook runs, so it is safe to call `saveMessages` or other methods from inside.
 
-Fires for all turn completion paths: WebSocket, sub-agent RPC, `saveMessages`, and auto-continuation.
+Fires for all turn completion paths that persist an assistant message: WebSocket, sub-agent RPC, `saveMessages()`, durable `submitMessages()` execution, `continueLastTurn()`, and auto-continuation.
 
 ```typescript
 onChatResponse(result: ChatResponseResult): void | Promise<void>

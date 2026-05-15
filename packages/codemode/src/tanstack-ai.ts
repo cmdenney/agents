@@ -36,12 +36,11 @@ import type {
   ResolvedProvider,
   SimpleToolRecord
 } from "./executor";
-import { normalizeCode } from "./normalize";
+import { runCode } from "./run-code";
 import { filterTools, extractFns } from "./resolve";
 import {
   DEFAULT_DESCRIPTION,
   type CreateCodeToolOptions,
-  type CodeOutput,
   normalizeProviders
 } from "./shared";
 import { jsonSchemaToType } from "./json-schema-types";
@@ -180,7 +179,7 @@ export function tanstackTools(
   name?: string
 ): ToolProvider {
   const filtered = tools.filter(
-    (t) => !("needsApproval" in t && t.needsApproval != null)
+    (t) => t.needsApproval !== true && typeof t.needsApproval !== "function"
   );
 
   const toolRecord: SimpleToolRecord = {};
@@ -266,25 +265,9 @@ export function createCodeTool(options: CreateCodeToolOptions): ServerTool {
     inputSchema: codeSchema
   });
 
-  return def.server(async ({ code }) => {
-    const normalizedCode = normalizeCode(code);
-
-    const executeResult = await executor.execute(
-      normalizedCode,
-      resolvedProviders
-    );
-
-    if (executeResult.error) {
-      const logCtx = executeResult.logs?.length
-        ? `\n\nConsole output:\n${executeResult.logs.join("\n")}`
-        : "";
-      throw new Error(`Code execution failed: ${executeResult.error}${logCtx}`);
-    }
-
-    const output: CodeOutput = { code, result: executeResult.result };
-    if (executeResult.logs) output.logs = executeResult.logs;
-    return output;
-  });
+  return def.server(async ({ code }) =>
+    runCode({ code, executor, providers: resolvedProviders })
+  );
 }
 
 /**

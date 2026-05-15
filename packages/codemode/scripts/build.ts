@@ -1,11 +1,17 @@
-import { execSync } from "node:child_process";
 import { build } from "tsdown";
+import { formatDeclarationFiles } from "../../../scripts/format-declarations";
 
 async function main() {
   await build({
     clean: true,
     dts: true,
-    entry: ["src/index.ts", "src/ai.ts", "src/mcp.ts", "src/tanstack-ai.ts"],
+    entry: [
+      "src/index.ts",
+      "src/ai.ts",
+      "src/mcp.ts",
+      "src/tanstack-ai.ts",
+      "src/browser.ts"
+    ],
     deps: {
       skipNodeModulesBundle: true,
       neverBundle: ["cloudflare:workers"]
@@ -16,7 +22,7 @@ async function main() {
   });
 
   // then run oxfmt on the generated .d.ts files
-  execSync("oxfmt --write ./dist/*.d.ts");
+  formatDeclarationFiles();
 
   process.exit(0);
 }

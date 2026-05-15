@@ -13,6 +13,8 @@ import { Agent, getCurrentAgent, routeAgentRequest } from "agents";
 import { MessageType, type OutgoingMessage } from "../types";
 import type {
   AgentToolEventMessage,
+  AgentToolLifecycleResult,
+  AgentToolRunInfo,
   AgentToolRunInspection,
   AgentToolStoredChunk,
   RunAgentToolResult
@@ -154,6 +156,36 @@ export class TestChatAgent extends AIChatAgent<Env> {
         { type: "text-end", id: "sse-t" },
         { type: "finish" }
       ]);
+    }
+
+    if (
+      options?.continuation === true &&
+      options.body?.reasoningContinuation === true
+    ) {
+      const chunks = [
+        { type: "start" },
+        { type: "reasoning-start", id: "reasoning_issue_1480" },
+        {
+          type: "reasoning-delta",
+          id: "reasoning_issue_1480",
+          delta: "continuation reasoning"
+        },
+        { type: "reasoning-end", id: "reasoning_issue_1480" },
+        { type: "text-start", id: "text_issue_1480" },
+        {
+          type: "text-delta",
+          id: "text_issue_1480",
+          delta: "continuation answer"
+        },
+        { type: "text-end", id: "text_issue_1480" },
+        { type: "finish" }
+      ];
+
+      if (options.body.delayContinuationChunks === true) {
+        return makeDelayedSSEChunkResponse(chunks, 100);
+      }
+
+      return makeSSEChunkResponse(chunks);
     }
 
     // Issue #1404: simulate the OpenAI Responses API "provider replay"
@@ -1878,8 +1910,16 @@ export class AIChatAgentToolChild extends AIChatAgent<Env> {
   }
 }
 
+type AgentToolFinishForTest = {
+  run: AgentToolRunInfo;
+  result: AgentToolLifecycleResult;
+};
+
 export class AIChatAgentToolParent extends Agent<Env> {
   private events: AgentToolEventMessage[] = [];
+  private finishes: AgentToolFinishForTest[] = [];
+  private finishRunIdsToThrow = new Set<string>();
+  private lifecycleOrder: string[] = [];
 
   override broadcast(
     msg: string | ArrayBuffer | ArrayBufferView,
@@ -1898,11 +1938,23 @@ export class AIChatAgentToolParent extends Agent<Env> {
     super.broadcast(msg, without);
   }
 
+  override async onAgentToolFinish(
+    run: AgentToolRunInfo,
+    result: AgentToolLifecycleResult
+  ): Promise<void> {
+    this.finishes.push({ run, result });
+    this.lifecycleOrder.push(`finish:${run.runId}`);
+    if (this.finishRunIdsToThrow.has(run.runId)) {
+      throw new Error(`finish failed for ${run.runId}`);
+    }
+  }
+
   async runChild(
     input: AgentToolInput,
     runId = crypto.randomUUID()
   ): Promise<RunAgentToolResult> {
     this.events = [];
+    this.finishes = [];
     return this.runAgentTool(AIChatAgentToolChild, {
       runId,
       parentToolCallId: "test-tool-call",
@@ -1937,6 +1989,284 @@ export class AIChatAgentToolParent extends Agent<Env> {
 
   getEventsForTest(): AgentToolEventMessage[] {
     return this.events;
+  }
+
+  getFinishesForTest(): AgentToolFinishForTest[] {
+    return this.finishes;
+  }
+
+  private insertRecoverableParentRunForTest(
+    runId: string,
+    agentType: string,
+    inputPreview: string,
+    startedAt: number,
+    status: "starting" | "running" = "running"
+  ): void {
+    this.sql`
+      INSERT INTO cf_agent_tool_runs (
+        run_id, parent_tool_call_id, agent_type, input_preview,
+        input_redacted, status, display_metadata, display_order, started_at
+      ) VALUES (
+        ${runId}, 'test-tool-call', ${agentType},
+        ${JSON.stringify(inputPreview)}, 1, ${status},
+        ${JSON.stringify({ name: "test child" })}, 0, ${startedAt}
+      )
+    `;
+  }
+
+  private async waitForTerminalInspectionForTest(
+    child: {
+      inspectAgentToolRun(
+        runId: string
+      ): Promise<AgentToolRunInspection | null>;
+    },
+    runId: string
+  ): Promise<AgentToolRunInspection> {
+    let inspection = await child.inspectAgentToolRun(runId);
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (
+        inspection &&
+        inspection.status !== "running" &&
+        inspection.status !== "starting"
+      ) {
+        return inspection;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inspection = await child.inspectAgentToolRun(runId);
+    }
+    throw new Error("Timed out waiting for child agent-tool completion");
+  }
+
+  private async prepareCompletedChildForRecoveryTest(
+    input: AgentToolInput,
+    runId: string
+  ): Promise<AgentToolRunInspection> {
+    const child = await this.subAgent(AIChatAgentToolChild, runId);
+    const started = await child.startAgentToolRun(input, { runId });
+    this.insertRecoverableParentRunForTest(
+      runId,
+      "AIChatAgentToolChild",
+      input.prompt,
+      started.startedAt
+    );
+    return this.waitForTerminalInspectionForTest(child, runId);
+  }
+
+  private async reconcileAgentToolRunsForTest(options?: {
+    deferFinishHooks?: boolean;
+  }): Promise<Array<() => Promise<void>>> {
+    return (
+      this as unknown as {
+        _reconcileAgentToolRuns(options?: {
+          deferFinishHooks?: boolean;
+        }): Promise<Array<() => Promise<void>>>;
+      }
+    )._reconcileAgentToolRuns(options);
+  }
+
+  private async runDeferredAgentToolFinishHooksForTest(
+    hooks: Array<() => Promise<void>>
+  ): Promise<void> {
+    await (
+      this as unknown as {
+        _runDeferredAgentToolFinishHooks(
+          hooks: Array<() => Promise<void>>
+        ): Promise<void>;
+      }
+    )._runDeferredAgentToolFinishHooks(hooks);
+  }
+
+  async reconcileCompletedChildForTest(
+    input: AgentToolInput,
+    runId = crypto.randomUUID()
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+    inspection: AgentToolRunInspection;
+  }> {
+    const inspection = await this.prepareCompletedChildForRecoveryTest(
+      input,
+      runId
+    );
+    this.events = [];
+    this.finishes = [];
+    await this.reconcileAgentToolRunsForTest();
+
+    return { events: this.events, finishes: this.finishes, inspection };
+  }
+
+  async reconcileRunningChildForTest(
+    input: AgentToolInput,
+    runId = crypto.randomUUID()
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+  }> {
+    const child = await this.subAgent(AIChatAgentToolChild, runId);
+    const started = await child.startAgentToolRun(
+      { ...input, delayMs: input.delayMs ?? 10_000 },
+      { runId }
+    );
+    this.insertRecoverableParentRunForTest(
+      runId,
+      "AIChatAgentToolChild",
+      input.prompt,
+      started.startedAt
+    );
+
+    this.events = [];
+    this.finishes = [];
+    try {
+      await this.reconcileAgentToolRunsForTest();
+    } finally {
+      await child.cancelAgentToolRun(runId, "test cleanup");
+    }
+
+    return { events: this.events, finishes: this.finishes };
+  }
+
+  async reconcileMissingChildForTest(runId = crypto.randomUUID()): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+  }> {
+    this.insertRecoverableParentRunForTest(
+      runId,
+      "MissingAgentToolChild",
+      "missing child",
+      Date.now()
+    );
+
+    this.events = [];
+    this.finishes = [];
+    await this.reconcileAgentToolRunsForTest();
+
+    return { events: this.events, finishes: this.finishes };
+  }
+
+  async reconcileCompletedChildWithDeferredFinishForTest(
+    input: AgentToolInput,
+    runId = crypto.randomUUID()
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+    finishesBeforeDrain: number;
+    lifecycleOrder: string[];
+  }> {
+    await this.prepareCompletedChildForRecoveryTest(input, runId);
+    this.events = [];
+    this.finishes = [];
+    this.lifecycleOrder = [];
+
+    const hooks = await this.reconcileAgentToolRunsForTest({
+      deferFinishHooks: true
+    });
+    const finishesBeforeDrain = this.finishes.length;
+    this.lifecycleOrder.push("after-on-start");
+    await this.runDeferredAgentToolFinishHooksForTest(hooks);
+
+    return {
+      events: this.events,
+      finishes: this.finishes,
+      finishesBeforeDrain,
+      lifecycleOrder: this.lifecycleOrder
+    };
+  }
+
+  async reconcileCompletedChildWithFailedStartupForTest(
+    input: AgentToolInput,
+    runId = crypto.randomUUID()
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+    deferredHookCount: number;
+    lifecycleOrder: string[];
+  }> {
+    await this.prepareCompletedChildForRecoveryTest(input, runId);
+    this.events = [];
+    this.finishes = [];
+    this.lifecycleOrder = [];
+
+    const hooks = await this.reconcileAgentToolRunsForTest({
+      deferFinishHooks: true
+    });
+
+    try {
+      this.lifecycleOrder.push("on-start-error");
+      throw new Error("test startup failure");
+    } catch {
+      // Mirrors the Agent startup contract: recovered finish hooks are only
+      // drained after successful user startup.
+    }
+
+    return {
+      events: this.events,
+      finishes: this.finishes,
+      deferredHookCount: hooks.length,
+      lifecycleOrder: this.lifecycleOrder
+    };
+  }
+
+  async reconcileCompletedChildWithReplayFailureForTest(
+    input: AgentToolInput,
+    runId = crypto.randomUUID()
+  ): Promise<{
+    events: AgentToolEventMessage[];
+    finishes: AgentToolFinishForTest[];
+  }> {
+    await this.prepareCompletedChildForRecoveryTest(input, runId);
+    this.events = [];
+    this.finishes = [];
+
+    type BroadcastStoredChunks = (
+      row: unknown,
+      sequence: number,
+      replay?: true,
+      connection?: unknown
+    ) => Promise<number>;
+    const self = this as unknown as {
+      _broadcastAgentToolStoredChunks: BroadcastStoredChunks;
+    };
+    const original = self._broadcastAgentToolStoredChunks.bind(
+      this
+    ) as BroadcastStoredChunks;
+    self._broadcastAgentToolStoredChunks = async () => {
+      throw new Error("test replay failure");
+    };
+    try {
+      await this.reconcileAgentToolRunsForTest();
+    } finally {
+      self._broadcastAgentToolStoredChunks = original;
+    }
+
+    return { events: this.events, finishes: this.finishes };
+  }
+
+  async reconcileTwoCompletedChildrenWithThrowingFinishForTest(): Promise<{
+    finishes: AgentToolFinishForTest[];
+    lifecycleOrder: string[];
+  }> {
+    const firstRunId = crypto.randomUUID();
+    const secondRunId = crypto.randomUUID();
+    await this.prepareCompletedChildForRecoveryTest(
+      { prompt: "first recovered child" },
+      firstRunId
+    );
+    await this.prepareCompletedChildForRecoveryTest(
+      { prompt: "second recovered child" },
+      secondRunId
+    );
+
+    this.events = [];
+    this.finishes = [];
+    this.lifecycleOrder = [];
+    this.finishRunIdsToThrow = new Set([firstRunId]);
+    const hooks = await this.reconcileAgentToolRunsForTest({
+      deferFinishHooks: true
+    });
+    await this.runDeferredAgentToolFinishHooksForTest(hooks);
+    this.finishRunIdsToThrow.clear();
+
+    return { finishes: this.finishes, lifecycleOrder: this.lifecycleOrder };
   }
 
   async inspectChild(runId: string): Promise<AgentToolRunInspection | null> {

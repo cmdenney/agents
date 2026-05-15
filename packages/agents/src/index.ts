@@ -104,7 +104,12 @@ export type {
   RunAgentToolResult
 } from "./agent-tool-types";
 
-export type { Connection, ConnectionContext, WSMessage } from "partyserver";
+export type {
+  Connection,
+  ConnectionContext,
+  RoutingRetryOptions,
+  WSMessage
+} from "partyserver";
 export { MessageType } from "./types";
 
 /**
@@ -565,6 +570,8 @@ type AgentToolRunStorageRow = {
   started_at: number;
   completed_at: number | null;
 };
+
+type DeferredAgentToolFinish = () => Promise<void>;
 
 export type ScheduleCriteria = {
   id?: string;
@@ -1126,6 +1133,7 @@ export class Agent<
    * parent-owned WebSocket handles during this window.
    */
   private _suppressProtocolBroadcasts = false;
+  private _protocolBroadcastExcludeIds = new Set<string>();
   private _cf_currentSubAgentBridge?: SubAgentConnectionBridgeLike;
   private _cf_virtualSubAgentConnections = new Map<
     string,
@@ -1900,10 +1908,22 @@ export class Agent<
               );
             }
 
-            if (this.state) {
+            const wasExcludedFromStateInitBroadcast =
+              this._protocolBroadcastExcludeIds.has(connection.id);
+            let currentState: State | undefined;
+            this._protocolBroadcastExcludeIds.add(connection.id);
+            try {
+              currentState = this.state;
+            } finally {
+              if (!wasExcludedFromStateInitBroadcast) {
+                this._protocolBroadcastExcludeIds.delete(connection.id);
+              }
+            }
+
+            if (currentState !== undefined) {
               connection.send(
                 JSON.stringify({
-                  state: this.state,
+                  state: currentState,
                   type: MessageType.CF_AGENT_STATE
                 })
               );
@@ -1994,15 +2014,26 @@ export class Agent<
 
             this._checkOrphanedWorkflows();
             await this._checkRunFibers();
-            await this._reconcileAgentToolRuns();
+            const recoveredAgentToolFinishes =
+              await this._reconcileAgentToolRuns({
+                deferFinishHooks: true
+              });
 
             this._insideOnStart = true;
             this._warnedScheduleInOnStart.clear();
+            let result: Awaited<ReturnType<typeof _onStart>>;
             try {
-              return await _onStart(props);
+              result = await _onStart(props);
             } finally {
               this._insideOnStart = false;
             }
+            // Recovered finish hooks run only after successful user startup.
+            // If onStart fails, durable recovery state is already finalized,
+            // but user hook side effects may depend on startup-initialized mirrors.
+            await this._runDeferredAgentToolFinishHooks(
+              recoveredAgentToolFinishes
+            );
+            return result;
           });
         }
       );
@@ -2069,7 +2100,7 @@ export class Agent<
   private _broadcastProtocol(msg: string, excludeIds: string[] = []) {
     if (this._suppressProtocolBroadcasts) return;
 
-    const exclude = [...excludeIds];
+    const exclude = [...excludeIds, ...this._protocolBroadcastExcludeIds];
     for (const conn of this.getConnections()) {
       if (!this.isConnectionProtocolEnabled(conn)) {
         exclude.push(conn.id);
@@ -2399,7 +2430,7 @@ export class Agent<
    * IMPORTANT: This hook must be synchronous.
    */
   // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
-  validateStateChange(nextState: State, source: Connection | "server") {
+  validateStateChange(_nextState: State, _source: Connection | "server") {
     // override this to validate state updates
   }
 
@@ -2412,7 +2443,7 @@ export class Agent<
    * @param source Source of the state update ("server" or a client connection)
    */
   // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
-  onStateChanged(state: State | undefined, source: Connection | "server") {
+  onStateChanged(_state: State | undefined, _source: Connection | "server") {
     // override this to handle state updates after persist + broadcast
   }
 
@@ -2428,7 +2459,7 @@ export class Agent<
    * @param source Source of the state update ("server" or a client connection)
    */
   // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
-  onStateUpdate(state: State | undefined, source: Connection | "server") {
+  onStateUpdate(_state: State | undefined, _source: Connection | "server") {
     // override this to handle state updates (deprecated — use onStateChanged)
   }
 
@@ -4285,7 +4316,7 @@ export class Agent<
   async _cf_dispatchScheduledCallback(
     ownerPath: ReadonlyArray<AgentPathStep>,
     row: ScheduleStorageRow
-  ): Promise<void> {
+  ): Promise<boolean> {
     const selfPath = this.selfPath;
     if (!this._isSameAgentPathPrefix(selfPath, ownerPath)) {
       throw new Error(
@@ -4295,14 +4326,23 @@ export class Agent<
 
     if (selfPath.length === ownerPath.length) {
       await this._executeScheduleCallback(row);
-      return;
+      return true;
     }
 
     const next = ownerPath[selfPath.length];
     if (!this.hasSubAgent(next.className, next.name)) {
-      throw new Error(
-        `Scheduled sub-agent ${next.className} "${next.name}" no longer exists.`
-      );
+      // The target facet was deleted or its registry entry was lost. Since
+      // this schedule can no longer be dispatched through the public registry,
+      // prune root-side bookkeeping for the stale sub-tree instead of
+      // repeatedly re-arming the same impossible alarm.
+      const stalePath = ownerPath.slice(0, selfPath.length + 1);
+      if (this._isFacet) {
+        const root = await this._rootAlarmOwner();
+        await root._cf_cleanupFacetPrefix(stalePath);
+      } else {
+        await this._cf_cleanupFacetPrefix(stalePath);
+      }
+      return false;
     }
 
     const stub = await this._cf_resolveSubAgent(next.className, next.name);
@@ -4310,9 +4350,9 @@ export class Agent<
       _cf_dispatchScheduledCallback(
         ownerPath: ReadonlyArray<AgentPathStep>,
         row: ScheduleStorageRow
-      ): Promise<void>;
+      ): Promise<boolean>;
     };
-    await handle._cf_dispatchScheduledCallback(ownerPath, row);
+    return handle._cf_dispatchScheduledCallback(ownerPath, row);
   }
 
   /**
@@ -4661,7 +4701,7 @@ export class Agent<
         if (row.owner_path) {
           try {
             const ownerPath = JSON.parse(row.owner_path) as AgentPathStep[];
-            await this._cf_dispatchScheduledCallback(ownerPath, row);
+            executed = await this._cf_dispatchScheduledCallback(ownerPath, row);
           } catch (e) {
             console.error(
               `error dispatching scheduled callback "${row.callback}"`,
@@ -4691,8 +4731,8 @@ export class Agent<
           }
         } else {
           await this._executeScheduleCallback(row);
+          executed = true;
         }
-        executed = true;
 
         if (this._destroyed) return;
         if (!executed) continue;
@@ -5740,7 +5780,6 @@ export class Agent<
         return this._resultFromAgentToolRow<Output>(existing);
       }
       return await this._replayAndInterruptAgentToolRun<Output>(
-        cls,
         existing,
         "Agent tool run was still running, but live-tail reattachment is not supported in this runtime."
       );
@@ -5836,16 +5875,7 @@ export class Agent<
           status: "aborted",
           error: reason
         };
-        this._updateAgentToolTerminal(runId, result);
-        this._broadcastAgentToolTerminal(
-          options.parentToolCallId,
-          sequence,
-          result
-        );
-        await this.onAgentToolFinish(
-          { ...runInfo, status: "aborted", completedAt: Date.now() },
-          result
-        );
+        await this._finishAgentToolRun(runInfo, result, { sequence });
         return result;
       } else {
         parentAbortListener = () => {
@@ -5891,16 +5921,7 @@ export class Agent<
           status: "aborted",
           error: reason
         };
-        this._updateAgentToolTerminal(runId, result);
-        this._broadcastAgentToolTerminal(
-          options.parentToolCallId,
-          sequence,
-          result
-        );
-        await this.onAgentToolFinish(
-          { ...runInfo, status: "aborted", completedAt: Date.now() },
-          result
-        );
+        await this._finishAgentToolRun(runInfo, result, { sequence });
         return result;
       }
 
@@ -5910,16 +5931,10 @@ export class Agent<
         agentType,
         inspection
       );
-      this._updateAgentToolTerminal(runId, result, inspection.completedAt);
-      this._broadcastAgentToolTerminal(
-        options.parentToolCallId,
+      await this._finishAgentToolRun(runInfo, result, {
         sequence,
-        result
-      );
-      await this.onAgentToolFinish(
-        { ...runInfo, status: result.status, completedAt: Date.now() },
-        result
-      );
+        completedAt: inspection.completedAt
+      });
       return result;
     } catch (error) {
       if (options.signal?.aborted) {
@@ -5934,16 +5949,7 @@ export class Agent<
           status: "aborted",
           error: reason
         };
-        this._updateAgentToolTerminal(runId, result);
-        this._broadcastAgentToolTerminal(
-          options.parentToolCallId,
-          sequence,
-          result
-        );
-        await this.onAgentToolFinish(
-          { ...runInfo, status: "aborted", completedAt: Date.now() },
-          result
-        );
+        await this._finishAgentToolRun(runInfo, result, { sequence });
         return result;
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -5953,16 +5959,7 @@ export class Agent<
         status: "error",
         error: message
       };
-      this._updateAgentToolTerminal(runId, result);
-      this._broadcastAgentToolTerminal(
-        options.parentToolCallId,
-        sequence,
-        result
-      );
-      await this.onAgentToolFinish(
-        { ...runInfo, status: "error", completedAt: Date.now() },
-        result
-      );
+      await this._finishAgentToolRun(runInfo, result, { sequence });
       return result;
     } finally {
       if (parentAbortListener && options.signal) {
@@ -6087,6 +6084,26 @@ export class Agent<
     };
   }
 
+  private _agentToolRunInfoFromRow(
+    row: AgentToolRunStorageRow,
+    status: AgentToolRunStatus = row.status,
+    completedAt = row.completed_at ?? undefined
+  ): AgentToolRunInfo {
+    return {
+      runId: row.run_id,
+      parentToolCallId: row.parent_tool_call_id ?? undefined,
+      agentType: row.agent_type,
+      inputPreview: this._parseAgentToolJson(row.input_preview),
+      status,
+      display: this._parseAgentToolJson(row.display_metadata) as
+        | AgentToolDisplayMetadata
+        | undefined,
+      displayOrder: row.display_order,
+      startedAt: row.started_at,
+      completedAt
+    };
+  }
+
   private _terminalResultFromInspection<Output>(
     agentType: string,
     inspection: AgentToolRunInspection<Output>
@@ -6114,6 +6131,51 @@ export class Agent<
       status: "error",
       error: inspection.error ?? "Agent tool run failed"
     };
+  }
+
+  private async _finishAgentToolRun<Output>(
+    run: AgentToolRunInfo,
+    result: RunAgentToolResult<Output>,
+    options?: {
+      sequence?: number;
+      completedAt?: number;
+      deferFinishHook?: boolean;
+    }
+  ): Promise<DeferredAgentToolFinish | undefined> {
+    const completedAt = options?.completedAt ?? Date.now();
+    this._updateAgentToolTerminal(run.runId, result, completedAt);
+    if (options?.sequence !== undefined) {
+      this._broadcastAgentToolTerminal(
+        run.parentToolCallId,
+        options.sequence,
+        result
+      );
+    }
+    const finish = () =>
+      this.onAgentToolFinish(
+        { ...run, status: result.status, completedAt },
+        result
+      );
+    if (options?.deferFinishHook) return finish;
+    await finish();
+    return undefined;
+  }
+
+  private async _runDeferredAgentToolFinishHooks(
+    hooks: DeferredAgentToolFinish[]
+  ): Promise<void> {
+    for (const hook of hooks) {
+      try {
+        await hook();
+      } catch (error) {
+        try {
+          await this.onError(error);
+        } catch {
+          // Recovery hooks are best-effort; one failed mirror write should not
+          // prevent the agent from starting or other recovered runs finalizing.
+        }
+      }
+    }
   }
 
   private _updateAgentToolTerminal<Output>(
@@ -6205,6 +6267,28 @@ export class Agent<
       );
     }
     return next;
+  }
+
+  private async _broadcastAgentToolStoredChunks(
+    row: Pick<
+      AgentToolRunStorageRow,
+      "run_id" | "agent_type" | "parent_tool_call_id"
+    >,
+    sequence: number,
+    replay?: true,
+    connection?: Connection
+  ): Promise<number> {
+    const child = await this._cf_resolveSubAgent(row.agent_type, row.run_id);
+    const adapter = this._asAgentToolChildAdapter(child);
+    const chunks = await adapter.getAgentToolChunks(row.run_id);
+    return this._broadcastAgentToolChunks(
+      row.parent_tool_call_id ?? undefined,
+      row.run_id,
+      chunks,
+      sequence,
+      replay,
+      connection
+    );
   }
 
   private async _forwardAgentToolStream(
@@ -6377,25 +6461,12 @@ export class Agent<
   }
 
   private async _replayAndInterruptAgentToolRun<Output>(
-    cls: ChatCapableAgentClass,
     row: AgentToolRunStorageRow,
     message: string
   ): Promise<RunAgentToolResult<Output>> {
-    const parentToolCallId = row.parent_tool_call_id ?? undefined;
     let sequence = 1;
     try {
-      const child = await this.subAgent(
-        cls as SubAgentClass<Agent>,
-        row.run_id
-      );
-      const adapter = this._asAgentToolChildAdapter<unknown, Output>(child);
-      const chunks = await adapter.getAgentToolChunks(row.run_id);
-      sequence = this._broadcastAgentToolChunks(
-        parentToolCallId,
-        row.run_id,
-        chunks,
-        sequence
-      );
+      sequence = await this._broadcastAgentToolStoredChunks(row, sequence);
     } catch {
       // Interruption is still the honest parent state if replay fails.
     }
@@ -6405,8 +6476,9 @@ export class Agent<
       status: "interrupted",
       error: message
     };
-    this._updateAgentToolTerminal(row.run_id, result);
-    this._broadcastAgentToolTerminal(parentToolCallId, sequence, result);
+    await this._finishAgentToolRun(this._agentToolRunInfoFromRow(row), result, {
+      sequence
+    });
     return result;
   }
 
@@ -6450,16 +6522,8 @@ export class Agent<
       );
 
       try {
-        const child = await this.subAgent(
-          this._agentToolClassByName(row.agent_type),
-          row.run_id
-        );
-        const adapter = this._asAgentToolChildAdapter(child);
-        const chunks = await adapter.getAgentToolChunks(row.run_id);
-        sequence = this._broadcastAgentToolChunks(
-          parentToolCallId,
-          row.run_id,
-          chunks,
+        sequence = await this._broadcastAgentToolStoredChunks(
+          row,
           sequence,
           true,
           connection
@@ -6487,55 +6551,75 @@ export class Agent<
     }
   }
 
-  private async _reconcileAgentToolRuns(): Promise<void> {
-    const rows = this.sql<{ run_id: string; agent_type: string }>`
-      SELECT run_id, agent_type FROM cf_agent_tool_runs
+  private async _reconcileAgentToolRuns(options?: {
+    deferFinishHooks?: boolean;
+  }): Promise<DeferredAgentToolFinish[]> {
+    const deferredFinishes: DeferredAgentToolFinish[] = [];
+    const rows = this.sql<AgentToolRunStorageRow>`
+      SELECT run_id, parent_tool_call_id, agent_type, input_preview, status,
+             summary, output_json, error_message, display_metadata, display_order,
+             started_at, completed_at
+      FROM cf_agent_tool_runs
       WHERE status IN ('starting', 'running')
       ORDER BY started_at ASC
     `;
     for (const row of rows) {
+      let sequence = 1;
+      let completedAt: number | undefined;
+      let result: RunAgentToolResult;
       try {
-        const cls = this._agentToolClassByName(row.agent_type);
-        if (!this.hasSubAgent(cls, row.run_id)) {
-          this._updateAgentToolTerminal(row.run_id, {
-            runId: row.run_id,
-            agentType: row.agent_type,
-            status: "interrupted",
-            error: "Agent tool child was not found during parent recovery."
-          });
-          continue;
-        }
-        const child = await this.subAgent(cls, row.run_id);
+        const child = await this._cf_resolveSubAgent(
+          row.agent_type,
+          row.run_id
+        );
         const adapter = this._asAgentToolChildAdapter(child);
         const inspection = await adapter.inspectAgentToolRun(row.run_id);
+        try {
+          sequence = await this._broadcastAgentToolStoredChunks(row, sequence);
+        } catch {
+          // Terminal reconciliation should still complete if chunk replay fails.
+        }
         if (
           !inspection ||
           inspection.status === "running" ||
           inspection.status === "starting"
         ) {
-          this._updateAgentToolTerminal(row.run_id, {
+          result = {
             runId: row.run_id,
             agentType: row.agent_type,
             status: "interrupted",
             error:
               "Agent tool run was still running, but live-tail reattachment is not supported in this runtime."
-          });
+          };
         } else {
-          this._updateAgentToolTerminal(
-            row.run_id,
-            this._terminalResultFromInspection(row.agent_type, inspection),
-            inspection.completedAt
+          result = this._terminalResultFromInspection(
+            row.agent_type,
+            inspection
           );
+          completedAt = inspection.completedAt;
         }
       } catch {
-        this._updateAgentToolTerminal(row.run_id, {
+        result = {
           runId: row.run_id,
           agentType: row.agent_type,
           status: "interrupted",
           error: "Agent tool run could not be inspected during parent recovery."
-        });
+        };
+      }
+      const deferredFinish = await this._finishAgentToolRun(
+        this._agentToolRunInfoFromRow(row),
+        result,
+        {
+          sequence,
+          completedAt,
+          deferFinishHook: options?.deferFinishHooks
+        }
+      );
+      if (deferredFinish) {
+        deferredFinishes.push(deferredFinish);
       }
     }
+    return deferredFinishes;
   }
 
   /**
@@ -8552,6 +8636,14 @@ export type AgentContext = DurableObjectState;
  */
 export type AgentOptions<Env> = PartyServerOptions<Env>;
 
+export type AgentGetOptions<
+  Env,
+  Props extends Record<string, unknown> = Record<string, unknown>
+> = Pick<
+  PartyServerOptions<Env, Props>,
+  "jurisdiction" | "locationHint" | "props" | "routingRetry"
+>;
+
 /**
  * Route a request to the appropriate Agent
  * @param request Request to route
@@ -8749,11 +8841,7 @@ export async function getAgentByName<
 >(
   namespace: DurableObjectNamespace<T>,
   name: string,
-  options?: {
-    jurisdiction?: DurableObjectJurisdiction;
-    locationHint?: DurableObjectLocationHint;
-    props?: Props;
-  }
+  options?: AgentGetOptions<Env, Props>
 ) {
   return getServerByName<Env, T>(namespace, name, options);
 }

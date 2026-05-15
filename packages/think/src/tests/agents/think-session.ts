@@ -4,10 +4,14 @@ import { Think } from "../../think";
 import type {
   StreamCallback,
   StreamableResult,
+  ChatOptions,
   ChatResponseResult,
   SaveMessagesResult,
   ChatRecoveryContext,
   ChatRecoveryOptions,
+  ThinkSubmissionInspection,
+  ThinkSubmissionStatus,
+  SubmitMessagesResult,
   TurnContext,
   TurnConfig,
   PrepareStepContext,
@@ -306,6 +310,8 @@ export class ThinkTestAgent extends Think {
     afterChunks: number;
     message: string;
   } | null = null;
+  private _stripTextResponseForTest = false;
+  private _agentToolOutputForTest = new Map<string, unknown>();
   private _responseLog: ChatResponseResult[] = [];
 
   override onChatError(error: unknown): unknown {
@@ -346,6 +352,10 @@ export class ThinkTestAgent extends Think {
 
   override onChatResponse(result: ChatResponseResult): void {
     this._responseLog.push(result);
+  }
+
+  protected override getAgentToolOutput(runId: string): unknown {
+    return this._agentToolOutputForTest.get(runId);
   }
 
   override beforeTurn(ctx: TurnContext): TurnConfig | void {
@@ -429,6 +439,10 @@ export class ThinkTestAgent extends Think {
     this._beforeStepAsyncDelayMs = ms;
   }
 
+  async resetTurnStateForTest(): Promise<void> {
+    this.resetTurnState();
+  }
+
   override onStepFinish(ctx: StepContext): void {
     // Capture a few fields from the full StepResult to confirm the
     // AI SDK shape is reaching the hook (text, finishReason, real usage,
@@ -502,39 +516,60 @@ export class ThinkTestAgent extends Think {
   protected override _transformInferenceResult(
     result: StreamableResult
   ): StreamableResult {
-    if (!this._errorConfig) return result;
+    if (!this._errorConfig && !this._stripTextResponseForTest) return result;
 
     const config = this._errorConfig;
-    const originalStream = result.toUIMessageStream();
-    const reader = (originalStream as unknown as ReadableStream).getReader();
-    let chunkCount = 0;
-    let shouldThrow = false;
+    const stripText = this._stripTextResponseForTest;
 
-    const wrapped: AsyncIterable<unknown> = {
-      [Symbol.asyncIterator]() {
-        return {
-          async next() {
-            if (shouldThrow) {
-              await reader.cancel();
-              throw new SimulatedChatError(config.message);
-            }
-            const { done, value } = await reader.read();
-            if (done) return { done: true as const, value: undefined };
-            chunkCount++;
-            if (chunkCount >= config.afterChunks) {
-              shouldThrow = true;
-            }
-            return { done: false as const, value };
-          },
-          async return() {
-            await reader.cancel();
-            return { done: true as const, value: undefined };
+    return {
+      toUIMessageStream(options?: { sendReasoning?: boolean }) {
+        const originalStream = result.toUIMessageStream(options);
+        const reader = (
+          originalStream as unknown as ReadableStream<unknown>
+        ).getReader();
+        let chunkCount = 0;
+        let shouldThrow = false;
+
+        const wrapped: AsyncIterable<unknown> = {
+          [Symbol.asyncIterator]() {
+            return {
+              async next() {
+                while (true) {
+                  if (shouldThrow && config) {
+                    await reader.cancel();
+                    throw new SimulatedChatError(config.message);
+                  }
+                  const { done, value } = await reader.read();
+                  if (done) return { done: true as const, value: undefined };
+                  chunkCount++;
+                  if (config && chunkCount >= config.afterChunks) {
+                    shouldThrow = true;
+                  }
+                  if (
+                    stripText &&
+                    value != null &&
+                    typeof value === "object" &&
+                    "type" in value &&
+                    (value.type === "text-start" ||
+                      value.type === "text-delta" ||
+                      value.type === "text-end")
+                  ) {
+                    continue;
+                  }
+                  return { done: false as const, value };
+                }
+              },
+              async return() {
+                await reader.cancel();
+                return { done: true as const, value: undefined };
+              }
+            };
           }
         };
+
+        return wrapped;
       }
     };
-
-    return { toUIMessageStream: () => wrapped };
   }
 
   // ── Test-specific public methods ───────────────────────────────
@@ -573,6 +608,26 @@ export class ThinkTestAgent extends Think {
   async testChatWithUIMessage(msg: UIMessage): Promise<TestChatResult> {
     const cb = new TestCollectingCallback();
     await this.chat(msg, cb);
+    return {
+      events: cb.events,
+      done: cb.doneCalled,
+      error: cb.errorMessage
+    };
+  }
+
+  async testChatWithIgnoredRuntimeTools(
+    message: string
+  ): Promise<TestChatResult> {
+    const cb = new TestCollectingCallback();
+    await this.chat(message, cb, {
+      tools: {
+        ignoredRuntimeTool: tool({
+          description: "Should not be merged into chat() turns.",
+          inputSchema: z.object({}),
+          execute: () => "ignored"
+        })
+      }
+    } as unknown as ChatOptions);
     return {
       events: cb.events,
       done: cb.doneCalled,
@@ -643,6 +698,21 @@ export class ThinkTestAgent extends Think {
 
   async setResponse(response: string): Promise<void> {
     this._response = response;
+  }
+
+  async setStripTextResponseForTest(strip: boolean): Promise<void> {
+    this._stripTextResponseForTest = strip;
+  }
+
+  async setAgentToolOutputForTest(
+    runId: string,
+    output: unknown
+  ): Promise<void> {
+    this._agentToolOutputForTest.set(runId, output);
+  }
+
+  async clearAgentToolOutputForTest(runId: string): Promise<void> {
+    this._agentToolOutputForTest.delete(runId);
   }
 
   private _multiChunks: string[] | null = null;
@@ -1278,12 +1348,17 @@ export class ThinkToolsTestAgent extends Think {
 // Tests saveMessages, continueLastTurn, and body persistence.
 
 export class ThinkProgrammaticTestAgent extends Think {
+  protected static override submissionRecoveryStaleMs = 15 * 60 * 1000;
+
   private _responseLog: ChatResponseResult[] = [];
+  private _submissionLog: ThinkSubmissionInspection[] = [];
   private _capturedTurnContexts: Array<{
     continuation?: boolean;
     body?: RpcJsonObject;
   }> = [];
   private _delayedChunks: { chunks: string[]; delayMs: number } | null = null;
+  private _throwBeforeTurnError: string | null = null;
+  private _submissionStatusDelayMs = 0;
 
   override getModel(): LanguageModel {
     if (this._delayedChunks) {
@@ -1299,7 +1374,21 @@ export class ThinkProgrammaticTestAgent extends Think {
     this._responseLog.push(result);
   }
 
+  override async onSubmissionStatus(
+    result: ThinkSubmissionInspection
+  ): Promise<void> {
+    if (this._submissionStatusDelayMs > 0) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, this._submissionStatusDelayMs)
+      );
+    }
+    this._submissionLog.push(result);
+  }
+
   override beforeTurn(ctx: TurnContext): void {
+    if (this._throwBeforeTurnError) {
+      throw new Error(this._throwBeforeTurnError);
+    }
     this._capturedTurnContexts.push({
       continuation: ctx.continuation,
       body: ctx.body as RpcJsonObject | undefined
@@ -1317,8 +1406,281 @@ export class ThinkProgrammaticTestAgent extends Think {
     this._delayedChunks = null;
   }
 
+  async setThrowingStreamError(message: string | null): Promise<void> {
+    this._throwBeforeTurnError = message;
+  }
+
+  async getProgrammaticStreamErrorCountForTest(): Promise<number> {
+    return (
+      this as unknown as { _programmaticStreamErrors: Map<string, string> }
+    )._programmaticStreamErrors.size;
+  }
+
+  async getSubmissionFinalStatusForTest(
+    resultStatus: SaveMessagesResult["status"],
+    streamError?: string
+  ): Promise<ThinkSubmissionStatus> {
+    return (
+      this as unknown as {
+        _getSubmissionFinalStatus: (
+          resultStatus: SaveMessagesResult["status"],
+          streamError: string | undefined
+        ) => ThinkSubmissionStatus;
+      }
+    )._getSubmissionFinalStatus(resultStatus, streamError);
+  }
+
+  async runNonSubmissionStreamFailureForTest(requestId: string): Promise<void> {
+    const result: StreamableResult = {
+      toUIMessageStream() {
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              async next() {
+                throw new SimulatedChatError("non-submission stream failed");
+              }
+            };
+          }
+        };
+      }
+    };
+    await (
+      this as unknown as {
+        _streamResult: (
+          requestId: string,
+          result: StreamableResult
+        ) => Promise<void>;
+      }
+    )._streamResult(requestId, result);
+  }
+
+  async setSubmissionStatusDelayForTest(delayMs: number): Promise<void> {
+    this._submissionStatusDelayMs = delayMs;
+  }
+
+  async setSubmissionRecoveryStaleMsForTest(ms: number): Promise<void> {
+    (
+      this.constructor as typeof ThinkProgrammaticTestAgent
+    ).submissionRecoveryStaleMs = ms;
+  }
+
   async testSaveMessages(msgs: UIMessage[]): Promise<SaveMessagesResult> {
     return this.saveMessages(msgs);
+  }
+
+  async testSubmitMessages(
+    text: string,
+    options?: {
+      submissionId?: string;
+      idempotencyKey?: string;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<SubmitMessagesResult> {
+    return this.submitMessages(
+      [
+        {
+          id: crypto.randomUUID(),
+          role: "user" as const,
+          parts: [{ type: "text" as const, text }]
+        }
+      ],
+      options
+    );
+  }
+
+  async testSubmitMessagesError(
+    text: string,
+    options?: {
+      submissionId?: string;
+      idempotencyKey?: string;
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<string> {
+    try {
+      await this.submitMessages(
+        [
+          {
+            id: crypto.randomUUID(),
+            role: "user" as const,
+            parts: [{ type: "text" as const, text }]
+          }
+        ],
+        options
+      );
+      return "";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async testSubmitMessagesEmptyError(): Promise<string> {
+    try {
+      await this.submitMessages([]);
+      return "";
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async inspectSubmissionForTest(
+    submissionId: string
+  ): Promise<ThinkSubmissionInspection | null> {
+    return this.inspectSubmission(submissionId);
+  }
+
+  async listSubmissionsForTest(options?: {
+    status?: ThinkSubmissionStatus | ThinkSubmissionStatus[];
+    limit?: number;
+  }): Promise<ThinkSubmissionInspection[]> {
+    return this.listSubmissions(options);
+  }
+
+  async cancelSubmissionForTest(
+    submissionId: string,
+    reason?: string
+  ): Promise<void> {
+    await this.cancelSubmission(submissionId, reason);
+  }
+
+  async deleteSubmissionForTest(submissionId: string): Promise<boolean> {
+    return this.deleteSubmission(submissionId);
+  }
+
+  async deleteSubmissionsForTest(options?: {
+    status?: ThinkSubmissionStatus | ThinkSubmissionStatus[];
+    completedBefore?: Date;
+    limit?: number;
+  }): Promise<number> {
+    return this.deleteSubmissions(options);
+  }
+
+  async drainSubmissionsForTest(): Promise<void> {
+    await this._drainThinkSubmissions();
+  }
+
+  async recoverSubmissionsForTest(): Promise<void> {
+    await (
+      this as unknown as { _recoverSubmissionsOnStart: () => Promise<void> }
+    )._recoverSubmissionsOnStart();
+  }
+
+  async resetTurnStateForTest(): Promise<void> {
+    this.resetTurnState();
+  }
+
+  async recoverChatFiberForTest(requestId: string): Promise<void> {
+    await this._handleInternalFiberRecovery({
+      id: `fiber-${requestId}`,
+      name: `${(this.constructor as typeof Think).CHAT_FIBER_NAME}:${requestId}`,
+      snapshot: null,
+      createdAt: Date.now()
+    });
+  }
+
+  async continueRecoveredChatForTest(requestId: string): Promise<void> {
+    await this._chatRecoveryContinue({ recoveredRequestId: requestId });
+  }
+
+  async cancelDuringRecoveredContinuationForTest(
+    requestId: string,
+    delayMs: number
+  ): Promise<void> {
+    const continuation = this._chatRecoveryContinue({
+      recoveredRequestId: requestId
+    });
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await this.cancelSubmission(requestId, "stop during recovery");
+    await continuation.catch(() => {});
+  }
+
+  async scheduleRecoveredContinuationForTest(requestId: string): Promise<void> {
+    await this.schedule(
+      60,
+      "_chatRecoveryContinue",
+      { recoveredRequestId: requestId },
+      { idempotent: true }
+    );
+  }
+
+  async insertSubmissionForTest(options: {
+    submissionId: string;
+    status?: ThinkSubmissionStatus;
+    requestId?: string;
+    messagesAppliedAt?: number | null;
+    completedAt?: number | null;
+    createdAt?: number;
+    messageIds?: string[];
+  }): Promise<void> {
+    (
+      this as unknown as { _ensureSubmissionTable: () => void }
+    )._ensureSubmissionTable();
+    const now = options.createdAt ?? Date.now();
+    const requestId = options.requestId ?? options.submissionId;
+    const status = options.status ?? "pending";
+    const messagesAppliedAt =
+      options.messagesAppliedAt === undefined
+        ? null
+        : options.messagesAppliedAt;
+    const startedAt = status === "running" ? now : null;
+    const completedAt =
+      options.completedAt === undefined ? null : options.completedAt;
+    const messageIds = options.messageIds ?? [crypto.randomUUID()];
+    const messagesJson = JSON.stringify(
+      messageIds.map((id) => ({
+        id,
+        role: "user",
+        parts: [{ type: "text", text: `Inserted ${options.submissionId}` }]
+      }))
+    );
+    this.sql`
+      INSERT INTO cf_think_submissions (
+        submission_id, idempotency_key, request_id, stream_id, status,
+        messages_json, metadata_json, error_message, created_at,
+        messages_applied_at, started_at, completed_at
+      )
+      VALUES (
+        ${options.submissionId}, NULL, ${requestId}, NULL, ${status},
+        ${messagesJson}, NULL, NULL, ${now}, ${messagesAppliedAt},
+        ${startedAt}, ${completedAt}
+      )
+    `;
+  }
+
+  async insertMalformedSubmissionForTest(options: {
+    submissionId: string;
+    requestId?: string;
+  }): Promise<void> {
+    (
+      this as unknown as { _ensureSubmissionTable: () => void }
+    )._ensureSubmissionTable();
+    const now = Date.now();
+    const requestId = options.requestId ?? options.submissionId;
+    this.sql`
+      INSERT INTO cf_think_submissions (
+        submission_id, idempotency_key, request_id, stream_id, status,
+        messages_json, metadata_json, error_message, created_at,
+        messages_applied_at, started_at, completed_at
+      )
+      VALUES (
+        ${options.submissionId}, NULL, ${requestId}, NULL, 'running',
+        '{', NULL, NULL, ${now}, NULL, ${now}, NULL
+      )
+    `;
+  }
+
+  async insertRecoverableFiberForTest(
+    requestId: string,
+    createdAt: number
+  ): Promise<void> {
+    this.sql`
+      INSERT INTO cf_agents_runs (id, name, snapshot, created_at)
+      VALUES (
+        ${`fiber-${requestId}`},
+        ${(this.constructor as typeof Think).CHAT_FIBER_NAME + ":" + requestId},
+        NULL,
+        ${createdAt}
+      )
+    `;
   }
 
   async testSaveMessagesWithFn(text: string): Promise<SaveMessagesResult> {
@@ -1469,6 +1831,10 @@ export class ThinkProgrammaticTestAgent extends Think {
 
   async getResponseLog(): Promise<ChatResponseResult[]> {
     return this._responseLog;
+  }
+
+  async getSubmissionLog(): Promise<ThinkSubmissionInspection[]> {
+    return this._submissionLog;
   }
 
   async clearResponseLog(): Promise<void> {
@@ -1630,6 +1996,54 @@ export class ThinkRecoveryTestAgent extends Think {
     return this._stashResult;
   }
 
+  async getLatestStreamSnapshot(): Promise<{
+    requestId: string;
+    status: "streaming" | "completed" | "error";
+    chunkCount: number;
+    text: string;
+  } | null> {
+    const streams = this.sql<{
+      id: string;
+      request_id: string;
+      status: "streaming" | "completed" | "error";
+    }>`
+      SELECT id, request_id, status
+      FROM cf_ai_chat_stream_metadata
+      ORDER BY created_at DESC
+      LIMIT 1
+    `;
+    const stream = streams[0];
+    if (!stream) return null;
+
+    const chunks = this.sql<{ body: string }>`
+      SELECT body
+      FROM cf_ai_chat_stream_chunks
+      WHERE stream_id = ${stream.id}
+      ORDER BY chunk_index ASC
+    `;
+
+    const text = chunks
+      .map((chunk) => {
+        try {
+          const parsed = JSON.parse(chunk.body) as {
+            type?: string;
+            delta?: string;
+          };
+          return parsed.type === "text-delta" ? (parsed.delta ?? "") : "";
+        } catch {
+          return "";
+        }
+      })
+      .join("");
+
+    return {
+      requestId: stream.request_id,
+      status: stream.status,
+      chunkCount: chunks.length,
+      text
+    };
+  }
+
   async testSaveMessages(text: string): Promise<SaveMessagesResult> {
     return this.saveMessages([
       {
@@ -1647,12 +2061,13 @@ export class ThinkRecoveryTestAgent extends Think {
   async insertInterruptedStream(
     streamId: string,
     requestId: string,
-    chunks: Array<{ body: string; index: number }>
+    chunks: Array<{ body: string; index: number }>,
+    status: "streaming" | "completed" | "error" = "streaming"
   ): Promise<void> {
     const now = Date.now();
     this.sql`
       INSERT INTO cf_ai_chat_stream_metadata (id, request_id, status, created_at)
-      VALUES (${streamId}, ${requestId}, 'active', ${now})
+      VALUES (${streamId}, ${requestId}, ${status}, ${now})
     `;
     for (const chunk of chunks) {
       const chunkId = `${streamId}-${chunk.index}`;
@@ -1661,6 +2076,15 @@ export class ThinkRecoveryTestAgent extends Think {
         VALUES (${chunkId}, ${streamId}, ${chunk.index}, ${chunk.body}, ${now})
       `;
     }
+  }
+
+  async getScheduledChatRecoveryCountForTest(): Promise<number> {
+    const rows = this.sql<{ count: number }>`
+      SELECT COUNT(*) as count
+      FROM cf_agents_schedules
+      WHERE callback = '_chatRecoveryContinue'
+    `;
+    return rows[0]?.count ?? 0;
   }
 
   async insertInterruptedFiber(

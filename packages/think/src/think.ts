@@ -88,18 +88,11 @@ import type {
   StreamTextOnChunkCallback,
   StreamTextOnStepFinishCallback,
   StreamTextOnToolCallFinishCallback,
-  TextStreamPart,
   ToolSet,
   TypedToolCall,
-  TypedToolResult,
   UIMessage
 } from "ai";
-import {
-  convertToModelMessages,
-  pruneMessages,
-  stepCountIs,
-  streamText
-} from "ai";
+import { convertToModelMessages, stepCountIs, streamText } from "ai";
 
 // Re-export AI SDK types that appear on Think's public lifecycle hooks
 // so users can import them from a single place.
@@ -117,12 +110,7 @@ import {
 } from "agents";
 
 const agentToolChunkEncoder = new TextEncoder();
-import type {
-  Connection,
-  FiberContext,
-  FiberRecoveryContext,
-  WSMessage
-} from "agents";
+import type { Connection, FiberRecoveryContext, WSMessage } from "agents";
 import {
   sanitizeMessage,
   enforceRowSizeLimit,
@@ -167,6 +155,23 @@ const MSG_STREAM_RESUMING = CHAT_MESSAGE_TYPES.STREAM_RESUMING;
 const MSG_STREAM_RESUME_NONE = CHAT_MESSAGE_TYPES.STREAM_RESUME_NONE;
 const MSG_MESSAGE_UPDATED = CHAT_MESSAGE_TYPES.MESSAGE_UPDATED;
 
+function sendIfOpen(connection: Connection, message: string): boolean {
+  try {
+    connection.send(message);
+    return true;
+  } catch (error) {
+    if (isWebSocketClosedSendError(error)) return false;
+    throw error;
+  }
+}
+
+function isWebSocketClosedSendError(error: unknown): boolean {
+  return (
+    error instanceof TypeError &&
+    error.message.includes("WebSocket send() after close")
+  );
+}
+
 /**
  * Callback interface for streaming chat events from a Think sub-agent.
  *
@@ -194,7 +199,6 @@ export interface StreamableResult {
  */
 export interface ChatOptions {
   signal?: AbortSignal;
-  tools?: ToolSet;
 }
 
 type AgentToolChildRunStatus =
@@ -210,6 +214,7 @@ type AgentToolChildRunRow = {
   stream_id: string | null;
   status: AgentToolChildRunStatus;
   summary: string | null;
+  output_json: string | null;
   error_message: string | null;
   started_at: number;
   completed_at: number | null;
@@ -230,6 +235,62 @@ type AgentToolRunInspection<Output = unknown> = {
 type AgentToolStoredChunk = {
   sequence: number;
   body: string;
+};
+
+export type ThinkSubmissionStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "aborted"
+  | "skipped"
+  | "error";
+
+export type SubmitMessagesOptions = {
+  submissionId?: string;
+  idempotencyKey?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type ThinkSubmissionInspection = {
+  submissionId: string;
+  idempotencyKey?: string;
+  requestId?: string;
+  status: ThinkSubmissionStatus;
+  error?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: number;
+  startedAt?: number;
+  completedAt?: number;
+};
+
+export type SubmitMessagesResult = ThinkSubmissionInspection & {
+  accepted: boolean;
+};
+
+export type ListSubmissionsOptions = {
+  status?: ThinkSubmissionStatus | ThinkSubmissionStatus[];
+  limit?: number;
+};
+
+export type DeleteSubmissionsOptions = {
+  status?: ThinkSubmissionStatus | ThinkSubmissionStatus[];
+  completedBefore?: Date;
+  limit?: number;
+};
+
+type ThinkSubmissionRow = {
+  submission_id: string;
+  idempotency_key: string | null;
+  request_id: string | null;
+  stream_id: string | null;
+  status: ThinkSubmissionStatus;
+  messages_json: string;
+  metadata_json: string | null;
+  error_message: string | null;
+  created_at: number;
+  messages_applied_at: number | null;
+  started_at: number | null;
+  completed_at: number | null;
 };
 
 // Lifecycle / result types are shared with `@cloudflare/ai-chat` via
@@ -261,8 +322,6 @@ import type {
  */
 export interface TurnInput {
   signal?: AbortSignal;
-  /** Extra tools from the caller (e.g. chat() options) — highest merge priority. */
-  callerTools?: ToolSet;
   /** Client-provided tool schemas for dynamic tool registration. */
   clientTools?: ClientToolSchema[];
   /** Custom body fields from the client request. */
@@ -657,6 +716,11 @@ export class Think<
 
       // 8. User's onStart
       await _onStart();
+
+      // 9. Durable submissions may run user-defined model/hooks, so start them
+      // after subclass initialization has completed.
+      await this._recoverSubmissionsOnStart();
+      this._startSubmissionDrain();
     };
   }
 
@@ -692,6 +756,11 @@ export class Think<
   private _agentToolLastErrors = new Map<string, string>();
   private _agentToolPreTurnAssistantIds = new Map<string, Set<string>>();
   private _agentToolLiveSequences = new Map<string, number>();
+  private _submissionTableEnsured = false;
+  private _drainingSubmissions = false;
+  private _submissionAbortControllers = new Map<string, AbortController>();
+  private _programmaticStreamErrors = new Map<string, string>();
+  protected static submissionRecoveryStaleMs = 15 * 60 * 1000;
 
   override broadcast(
     msg: string | ArrayBuffer | ArrayBufferView,
@@ -859,12 +928,90 @@ export class Think<
    * Used as fallback when no context blocks are configured via `configureSession`.
    */
   getSystemPrompt(): string {
-    return "You are a helpful assistant.";
+    return [
+      "You are a careful, capable assistant helping the user complete their task.",
+      "Use available tools when they materially improve accuracy or let you act on the user's request. Before changing code, understand the relevant context: existing patterns, dependencies, tests, and nearby conventions.",
+      "Keep changes focused on the user's request. Prefer small, idiomatic edits over broad rewrites or new abstractions. Do not introduce new dependencies, secrets, destructive actions, or persistent side effects unless the user clearly asks or approves.",
+      "When the task is complex, briefly state your approach and keep the user informed with concise progress updates. If you modify code, verify with the smallest relevant test, build, typecheck, lint, or runtime check available, and report any checks you could not run.",
+      "Be direct and useful in your final response: summarize the outcome, mention important files or commands, and call out real blockers or risks."
+    ].join("\n\n");
   }
 
   /** Return the tools available to the assistant. */
   getTools(): ToolSet {
     return {};
+  }
+
+  private _systemPromptForTurn(baseSystem: string, tools: ToolSet): string {
+    if (baseSystem.includes("You are running inside a Think agent.")) {
+      return baseSystem;
+    }
+
+    return `${baseSystem.trimEnd()}\n\n${this._buildThinkCapabilityBlock(tools)}`;
+  }
+
+  private _buildThinkCapabilityBlock(tools: ToolSet): string {
+    const toolNames = new Set(Object.keys(tools));
+    const hasTools = toolNames.size > 0;
+    const hasWorkspaceTools = [
+      "read",
+      "write",
+      "edit",
+      "list",
+      "find",
+      "grep",
+      "delete"
+    ].some((toolName) => toolNames.has(toolName));
+    const hasContextTools =
+      toolNames.has("load_context") || toolNames.has("unload_context");
+    const hasExtensionTools =
+      toolNames.has("load_extension") || toolNames.has("list_extensions");
+    const hasExecuteTool = toolNames.has("execute");
+
+    const lines = [
+      "You are running inside a Think agent.",
+      "",
+      "Capabilities available in this turn:"
+    ];
+
+    if (hasWorkspaceTools) {
+      lines.push(
+        "- You can inspect and edit the agent workspace using the available file tools."
+      );
+    }
+
+    if (hasTools) {
+      lines.push(
+        "- Use the tools exposed in this turn when they materially improve accuracy or let you act on the user's request. Treat tool descriptions and schemas as the source of truth."
+      );
+      lines.push(
+        "- Some tools may call server code, browser/client code, MCP servers, extensions, or delegated agents. Use them according to their descriptions."
+      );
+    }
+
+    if (hasContextTools) {
+      lines.push(
+        "- If context-loading tools are available, use them to load relevant memory, skills, or project context before acting on incomplete information."
+      );
+    }
+
+    if (hasExtensionTools) {
+      lines.push(
+        "- If extension tools are available, use them only when loading or inspecting extensions directly helps with the task."
+      );
+    }
+
+    if (hasExecuteTool) {
+      lines.push(
+        "- If sandboxed execution is available, prefer it for safe, bounded checks or coordinated multi-step operations."
+      );
+    }
+
+    lines.push(
+      "- Do not claim access to capabilities that are not exposed as tools in this turn."
+    );
+
+    return lines.join("\n");
   }
 
   /** Maximum number of tool-call steps per turn. Override via property or per-turn via TurnConfig. */
@@ -1179,19 +1326,16 @@ export class Think<
       ...extensionTools,
       ...contextTools,
       ...(this.mcp?.getAITools?.() ?? {}),
-      ...clientToolSet,
-      ...input.callerTools
+      ...clientToolSet
     };
 
     const frozenPrompt = await this.session.freezeSystemPrompt();
-    const system = frozenPrompt || this.getSystemPrompt();
+    const baseSystem = frozenPrompt || this.getSystemPrompt();
+    const system = this._systemPromptForTurn(baseSystem, tools);
 
     const history = this.session.getHistory();
     const truncated = truncateOlderMessages(history) as UIMessage[];
-    const messages = pruneMessages({
-      messages: await convertToModelMessages(truncated, { tools }),
-      toolCalls: "before-last-2-messages"
-    });
+    const messages = await convertToModelMessages(truncated, { tools });
 
     if (messages.length === 0) {
       throw new Error(
@@ -1214,7 +1358,12 @@ export class Think<
     const config = await this._pipelineExtensionBeforeTurn(ctx, subclassConfig);
 
     const finalModel = config.model ?? model;
-    const finalSystem = config.system ?? system;
+    const finalSystem =
+      config.system ??
+      this._systemPromptForTurn(
+        baseSystem,
+        config.tools ? { ...tools, ...config.tools } : tools
+      );
     const finalMessages = config.messages ?? messages;
     const mergedTools: ToolSet = config.tools
       ? { ...tools, ...config.tools }
@@ -1787,100 +1936,86 @@ export class Think<
     options?: ChatOptions
   ): Promise<void> {
     const requestId = crypto.randomUUID();
+    const ignoredTools = (options as { tools?: unknown } | undefined)?.tools;
+    if (
+      ignoredTools != null &&
+      typeof ignoredTools === "object" &&
+      Object.keys(ignoredTools).length > 0
+    ) {
+      console.warn(
+        "[Think] chat() no longer accepts options.tools. Define durable tools on the child agent with getTools(), or use runAgentTool()/agentTool() for parent-child orchestration."
+      );
+    }
 
-    await this._turnQueue.enqueue(requestId, async () => {
-      const userMsg: UIMessage =
-        typeof userMessage === "string"
-          ? {
-              id: crypto.randomUUID(),
-              role: "user",
-              parts: [{ type: "text", text: userMessage }]
-            }
-          : userMessage;
+    await this.keepAliveWhile(async () => {
+      await this._turnQueue.enqueue(requestId, async () => {
+        const userMsg: UIMessage =
+          typeof userMessage === "string"
+            ? {
+                id: crypto.randomUUID(),
+                role: "user",
+                parts: [{ type: "text", text: userMessage }]
+              }
+            : userMessage;
 
-      await this.session.appendMessage(userMsg);
+        await this.session.appendMessage(userMsg);
 
-      const accumulator = new StreamAccumulator({
-        messageId: crypto.randomUUID()
-      });
-
-      try {
-        const result = await agentContext.run(
-          {
-            agent: this,
-            connection: undefined,
-            request: undefined,
-            email: undefined
-          },
-          () =>
-            this._runInferenceLoop({
-              signal: options?.signal,
-              callerTools: options?.tools,
-              continuation: false
-            })
+        const abortSignal = this._aborts.getSignal(requestId);
+        const detachExternal = this._aborts.linkExternal(
+          requestId,
+          options?.signal
         );
-
-        this._insideInferenceLoop = true;
-        let aborted = false;
         try {
-          for await (const chunk of result.toUIMessageStream()) {
-            if (options?.signal?.aborted) {
-              aborted = true;
-              break;
+          const chatBody = async () => {
+            let result: StreamableResult;
+            try {
+              result = await agentContext.run(
+                {
+                  agent: this,
+                  connection: undefined,
+                  request: undefined,
+                  email: undefined
+                },
+                () =>
+                  this._runInferenceLoop({
+                    signal: abortSignal,
+                    continuation: false
+                  })
+              );
+            } catch (error) {
+              const wrapped = this.onChatError(error);
+              const errorMessage =
+                wrapped instanceof Error ? wrapped.message : String(wrapped);
+              if (callback.onError) {
+                await callback.onError(errorMessage);
+                return;
+              }
+              throw wrapped;
             }
-            accumulator.applyChunk(chunk as unknown as StreamChunkData);
-            await callback.onEvent(JSON.stringify(chunk));
+
+            await this._streamResultToRpcCallback(
+              requestId,
+              result,
+              callback,
+              abortSignal
+            );
+          };
+
+          if (this.chatRecovery) {
+            await this.runFiber(
+              `${(this.constructor as typeof Think).CHAT_FIBER_NAME}:${requestId}`,
+              async () => {
+                await chatBody();
+              }
+            );
+          } else {
+            await chatBody();
           }
         } finally {
-          this._insideInferenceLoop = false;
+          detachExternal();
+          this._aborts.remove(requestId);
         }
-
-        const assistantMsg = accumulator.toMessage();
-        this._persistAssistantMessage(assistantMsg);
-
-        if (!aborted) {
-          await callback.onDone();
-          await this._fireResponseHook({
-            message: assistantMsg,
-            requestId,
-            continuation: false,
-            status: "completed"
-          });
-        } else {
-          await this._fireResponseHook({
-            message: assistantMsg,
-            requestId,
-            continuation: false,
-            status: "aborted"
-          });
-        }
-      } catch (error) {
-        const assistantMsg =
-          accumulator.parts.length > 0 ? accumulator.toMessage() : null;
-        if (assistantMsg) {
-          this._persistAssistantMessage(assistantMsg);
-        }
-
-        const wrapped = this.onChatError(error);
-        const errorMessage =
-          wrapped instanceof Error ? wrapped.message : String(wrapped);
-
-        if (assistantMsg) {
-          await this._fireResponseHook({
-            message: assistantMsg,
-            requestId,
-            continuation: false,
-            status: "error",
-            error: errorMessage
-          });
-        }
-
-        if (callback.onError) {
-          await callback.onError(errorMessage);
-        } else {
-          throw wrapped;
-        }
-      }
+      });
     });
   }
 
@@ -1893,6 +2028,7 @@ export class Think<
 
   /** Clear all messages from storage. */
   clearMessages(): void {
+    this.resetTurnState();
     this.session.clearMessages();
   }
 
@@ -1904,18 +2040,34 @@ export class Think<
         stream_id TEXT,
         status TEXT NOT NULL,
         summary TEXT,
+        output_json TEXT,
         error_message TEXT,
         started_at INTEGER NOT NULL,
         completed_at INTEGER
       )
     `;
+
+    this._addAgentToolChildRunColumnIfMissing(
+      "ALTER TABLE cf_agent_tool_child_runs ADD COLUMN output_json TEXT"
+    );
+  }
+
+  private _addAgentToolChildRunColumnIfMissing(sql: string): void {
+    try {
+      this.ctx.storage.sql.exec(sql);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.toLowerCase().includes("duplicate column")) {
+        throw error;
+      }
+    }
   }
 
   private _readAgentToolChildRun(runId: string): AgentToolChildRunRow | null {
     this._ensureAgentToolChildRunTable();
     const rows = this.sql<AgentToolChildRunRow>`
-      SELECT run_id, request_id, stream_id, status, summary, error_message,
-             started_at, completed_at
+      SELECT run_id, request_id, stream_id, status, summary, output_json,
+             error_message, started_at, completed_at
       FROM cf_agent_tool_child_runs
       WHERE run_id = ${runId}
       LIMIT 1
@@ -1927,12 +2079,17 @@ export class Think<
     row: AgentToolChildRunRow,
     output?: Output
   ): AgentToolRunInspection<Output> {
+    const storedOutput =
+      row.output_json === null
+        ? output
+        : (Think._parseAgentToolOutput(row.output_json) as Output);
+
     return {
       runId: row.run_id,
       status: row.status,
       requestId: row.request_id ?? undefined,
       streamId: row.stream_id ?? undefined,
-      output,
+      output: storedOutput,
       summary: row.summary ?? undefined,
       error: row.error_message ?? undefined,
       startedAt: row.started_at,
@@ -1952,6 +2109,20 @@ export class Think<
 
   protected getAgentToolOutput(_runId: string): unknown {
     return undefined;
+  }
+
+  protected getAgentToolSummary(runId: string, output: unknown): string {
+    const text = this._getAgentToolFinalText(runId);
+    if (text) return text;
+    if (typeof output === "string") return output;
+    if (output !== undefined) {
+      try {
+        return JSON.stringify(output);
+      } catch {
+        return String(output);
+      }
+    }
+    return "";
   }
 
   async startAgentToolRun(
@@ -1994,18 +2165,20 @@ export class Think<
           this._resumableStream
             .getAllStreamMetadata()
             .find((m) => m.request_id === result.requestId)?.id ?? null;
-        const summary = this._getAgentToolFinalText(options.runId);
+        const output = this.getAgentToolOutput(options.runId);
+        const summary = this.getAgentToolSummary(options.runId, output);
         const streamError = this._agentToolLastErrors.get(options.runId);
+        const skipped = result.status === "skipped";
         const status: AgentToolChildRunStatus =
           result.status === "aborted"
             ? "aborted"
-            : streamError || !summary
+            : skipped || streamError
               ? "error"
               : "completed";
-        const error =
+        const error: string | null =
           status === "error"
             ? (streamError ??
-              `${this.constructor.name} finished without producing assistant text.`)
+              "Agent tool run was skipped before the child could finish.")
             : null;
         this.sql`
           UPDATE cf_agent_tool_child_runs
@@ -2013,6 +2186,7 @@ export class Think<
               stream_id = ${streamId},
               status = ${status},
               summary = ${summary},
+              output_json = ${Think._stringifyAgentToolOutput(output)},
               error_message = ${error},
               completed_at = ${Date.now()}
           WHERE run_id = ${options.runId}
@@ -2131,6 +2305,24 @@ export class Think<
     return stream as unknown as ReadableStream<AgentToolStoredChunk>;
   }
 
+  private static _stringifyAgentToolOutput(output: unknown): string | null {
+    if (output === undefined) return null;
+    try {
+      return JSON.stringify(output);
+    } catch {
+      return JSON.stringify(String(output));
+    }
+  }
+
+  private static _parseAgentToolOutput(value: string | null): unknown {
+    if (value === null) return undefined;
+    try {
+      return JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+
   private _getAgentToolFinalText(runId: string): string | null {
     const before = this._agentToolPreTurnAssistantIds.get(runId);
     if (!before) return null;
@@ -2143,6 +2335,750 @@ export class Think<
       if (text.length > 0) return text;
     }
     return null;
+  }
+
+  // ── Durable programmatic submissions ───────────────────────────
+
+  private _ensureSubmissionTable(): void {
+    if (this._submissionTableEnsured) return;
+    this.sql`
+      CREATE TABLE IF NOT EXISTS cf_think_submissions (
+        submission_id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
+        request_id TEXT,
+        stream_id TEXT,
+        status TEXT NOT NULL,
+        messages_json TEXT NOT NULL,
+        metadata_json TEXT,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        messages_applied_at INTEGER,
+        started_at INTEGER,
+        completed_at INTEGER
+      )
+    `;
+    this.sql`
+      CREATE INDEX IF NOT EXISTS cf_think_submissions_status_created_idx
+      ON cf_think_submissions (status, created_at, submission_id)
+    `;
+    this.sql`
+      CREATE INDEX IF NOT EXISTS cf_think_submissions_request_status_idx
+      ON cf_think_submissions (request_id, status)
+    `;
+    this.sql`
+      CREATE INDEX IF NOT EXISTS cf_think_submissions_status_completed_idx
+      ON cf_think_submissions (status, completed_at, created_at)
+    `;
+    this._submissionTableEnsured = true;
+  }
+
+  private _readSubmission(submissionId: string): ThinkSubmissionRow | null {
+    this._ensureSubmissionTable();
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE submission_id = ${submissionId}
+      LIMIT 1
+    `;
+    return rows[0] ?? null;
+  }
+
+  private _readSubmissionByIdempotencyKey(
+    idempotencyKey: string
+  ): ThinkSubmissionRow | null {
+    this._ensureSubmissionTable();
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE idempotency_key = ${idempotencyKey}
+      LIMIT 1
+    `;
+    return rows[0] ?? null;
+  }
+
+  private _normalizeStatusFilter(
+    status?: ThinkSubmissionStatus | ThinkSubmissionStatus[]
+  ): Set<ThinkSubmissionStatus> | null {
+    if (!status) return null;
+    return new Set(Array.isArray(status) ? status : [status]);
+  }
+
+  private _listSubmissionRows(
+    options?: ListSubmissionsOptions
+  ): ThinkSubmissionRow[] {
+    this._ensureSubmissionTable();
+    const limit = Math.min(Math.max(options?.limit ?? 50, 1), 100);
+    const statuses = this._normalizeStatusFilter(options?.status);
+    if (statuses) {
+      return [...statuses]
+        .flatMap((status) => this._listSubmissionRowsByStatus(status, limit))
+        .sort((a, b) =>
+          b.created_at === a.created_at
+            ? b.submission_id.localeCompare(a.submission_id)
+            : b.created_at - a.created_at
+        )
+        .slice(0, limit);
+    }
+
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      ORDER BY created_at DESC, submission_id DESC
+      LIMIT ${limit}
+    `;
+    return rows;
+  }
+
+  private _listSubmissionRowsByStatus(
+    status: ThinkSubmissionStatus,
+    limit: number
+  ): ThinkSubmissionRow[] {
+    return this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE status = ${status}
+      ORDER BY created_at DESC, submission_id DESC
+      LIMIT ${limit}
+    `;
+  }
+
+  private _inspectionFromSubmissionRow(
+    row: ThinkSubmissionRow
+  ): ThinkSubmissionInspection {
+    const metadata = this._parseJsonObject(row.metadata_json);
+    return {
+      submissionId: row.submission_id,
+      idempotencyKey: row.idempotency_key ?? undefined,
+      requestId: row.request_id ?? undefined,
+      status: row.status,
+      error: row.error_message ?? undefined,
+      metadata: metadata ?? undefined,
+      createdAt: row.created_at,
+      startedAt: row.started_at ?? undefined,
+      completedAt: row.completed_at ?? undefined
+    };
+  }
+
+  private _parseJsonObject(
+    value: string | null
+  ): Record<string, unknown> | null {
+    if (value === null) return null;
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+      ) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Invalid metadata should not prevent inspection.
+    }
+    return null;
+  }
+
+  private _parseSubmissionMessages(value: string): UIMessage[] {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error("Stored submission messages are invalid");
+    }
+    return parsed as UIMessage[];
+  }
+
+  private _serializeSubmissionMessages(messages: UIMessage[]): string {
+    return JSON.stringify(
+      messages.map((message) => enforceRowSizeLimit(sanitizeMessage(message)))
+    );
+  }
+
+  private _serializeMetadata(
+    metadata: Record<string, unknown> | undefined
+  ): string | null {
+    return metadata === undefined ? null : JSON.stringify(metadata);
+  }
+
+  private async _emitSubmissionStatus(row: ThinkSubmissionRow): Promise<void> {
+    const inspection = this._inspectionFromSubmissionRow(row);
+    this._emit("submission:status", {
+      submissionId: inspection.submissionId,
+      requestId: inspection.requestId,
+      status: inspection.status
+    });
+    if (inspection.status === "error" && inspection.error) {
+      this._emit("submission:error", {
+        submissionId: inspection.submissionId,
+        requestId: inspection.requestId,
+        error: inspection.error
+      });
+    }
+    await this.keepAliveWhile(async () => {
+      try {
+        await this.onSubmissionStatus(inspection);
+      } catch (error) {
+        console.error("[Think] onSubmissionStatus failed", error);
+      }
+    });
+  }
+
+  protected onSubmissionStatus(
+    _submission: ThinkSubmissionInspection
+  ): void | Promise<void> {}
+
+  async inspectSubmission(
+    submissionId: string
+  ): Promise<ThinkSubmissionInspection | null> {
+    const row = this._readSubmission(submissionId);
+    return row ? this._inspectionFromSubmissionRow(row) : null;
+  }
+
+  async listSubmissions(
+    options?: ListSubmissionsOptions
+  ): Promise<ThinkSubmissionInspection[]> {
+    return this._listSubmissionRows(options).map((row) =>
+      this._inspectionFromSubmissionRow(row)
+    );
+  }
+
+  async deleteSubmission(submissionId: string): Promise<boolean> {
+    const row = this._readSubmission(submissionId);
+    if (!row || !this._isTerminalSubmissionStatus(row.status)) return false;
+    this.sql`
+      DELETE FROM cf_think_submissions
+      WHERE submission_id = ${submissionId}
+        AND status IN ('completed', 'aborted', 'skipped', 'error')
+    `;
+    return true;
+  }
+
+  async deleteSubmissions(options?: DeleteSubmissionsOptions): Promise<number> {
+    this._ensureSubmissionTable();
+    const statuses =
+      this._normalizeStatusFilter(options?.status) ??
+      new Set<ThinkSubmissionStatus>([
+        "completed",
+        "aborted",
+        "skipped",
+        "error"
+      ]);
+    const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
+    const completedBefore = options?.completedBefore?.getTime();
+    const rows = [...statuses]
+      .flatMap((status) =>
+        this._listTerminalSubmissionRowsForDelete(
+          status,
+          limit,
+          completedBefore
+        )
+      )
+      .sort((a, b) =>
+        (a.completed_at ?? a.created_at) === (b.completed_at ?? b.created_at)
+          ? a.created_at - b.created_at
+          : (a.completed_at ?? a.created_at) - (b.completed_at ?? b.created_at)
+      )
+      .slice(0, limit);
+
+    let deleted = 0;
+    for (const row of rows) {
+      if (!this._isTerminalSubmissionStatus(row.status)) continue;
+      this.sql`
+        DELETE FROM cf_think_submissions
+        WHERE submission_id = ${row.submission_id}
+          AND status IN ('completed', 'aborted', 'skipped', 'error')
+      `;
+      deleted++;
+    }
+    return deleted;
+  }
+
+  private _listTerminalSubmissionRowsForDelete(
+    status: ThinkSubmissionStatus,
+    limit: number,
+    completedBefore: number | undefined
+  ): ThinkSubmissionRow[] {
+    if (completedBefore === undefined) {
+      return this.sql<ThinkSubmissionRow>`
+        SELECT submission_id, idempotency_key, request_id, stream_id, status,
+               messages_json, metadata_json, error_message, created_at,
+               messages_applied_at, started_at, completed_at
+        FROM cf_think_submissions
+        WHERE status = ${status}
+        ORDER BY completed_at ASC, created_at ASC
+        LIMIT ${limit}
+      `;
+    }
+
+    return this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE status = ${status}
+        AND completed_at IS NOT NULL
+        AND completed_at < ${completedBefore}
+      ORDER BY completed_at ASC, created_at ASC
+      LIMIT ${limit}
+    `;
+  }
+
+  private _isTerminalSubmissionStatus(status: ThinkSubmissionStatus): boolean {
+    return (
+      status === "completed" ||
+      status === "aborted" ||
+      status === "skipped" ||
+      status === "error"
+    );
+  }
+
+  async cancelSubmission(
+    submissionId: string,
+    reason?: unknown
+  ): Promise<void> {
+    const row = this._readSubmission(submissionId);
+    if (!row || this._isTerminalSubmissionStatus(row.status)) return;
+
+    const completedAt = Date.now();
+    const errorMessage =
+      reason === undefined
+        ? null
+        : reason instanceof Error
+          ? reason.message
+          : String(reason);
+    this._submissionAbortControllers.get(submissionId)?.abort(reason);
+    if (row.request_id) {
+      this.abortRequest(row.request_id, reason);
+    }
+
+    this.sql`
+      UPDATE cf_think_submissions
+      SET status = 'aborted',
+          error_message = ${errorMessage},
+          completed_at = ${completedAt}
+      WHERE submission_id = ${submissionId}
+        AND status IN ('pending', 'running')
+    `;
+
+    const updated = this._readSubmission(submissionId);
+    if (updated?.status === "aborted") {
+      await this._emitSubmissionStatus(updated);
+    }
+  }
+
+  async submitMessages(
+    messages: UIMessage[],
+    options?: SubmitMessagesOptions
+  ): Promise<SubmitMessagesResult> {
+    this._ensureSubmissionTable();
+    if (messages.length === 0) {
+      throw new Error("submitMessages requires at least one message");
+    }
+
+    const existingById = options?.submissionId
+      ? this._readSubmission(options.submissionId)
+      : null;
+    const existingByKey = options?.idempotencyKey
+      ? this._readSubmissionByIdempotencyKey(options.idempotencyKey)
+      : null;
+
+    if (
+      existingById &&
+      existingByKey &&
+      existingById.submission_id !== existingByKey.submission_id
+    ) {
+      throw new Error(
+        "submissionId and idempotencyKey refer to different submissions"
+      );
+    }
+    if (
+      existingByKey &&
+      options?.submissionId &&
+      existingByKey.submission_id !== options.submissionId
+    ) {
+      throw new Error(
+        "submissionId and idempotencyKey refer to different submissions"
+      );
+    }
+    if (
+      existingById &&
+      options?.idempotencyKey &&
+      existingById.idempotency_key !== null &&
+      existingById.idempotency_key !== options.idempotencyKey
+    ) {
+      throw new Error(
+        "submissionId and idempotencyKey refer to different submissions"
+      );
+    }
+
+    const existing = existingById ?? existingByKey;
+    if (existing) {
+      if (existing.status === "pending") {
+        await this._scheduleSubmissionDrain();
+        this._startSubmissionDrain();
+      }
+      return {
+        ...this._inspectionFromSubmissionRow(existing),
+        accepted: false
+      };
+    }
+
+    const submissionId = options?.submissionId ?? crypto.randomUUID();
+    const requestId = submissionId;
+    const now = Date.now();
+    const messagesJson = this._serializeSubmissionMessages(messages);
+    const metadataJson = this._serializeMetadata(options?.metadata);
+
+    this.sql`
+      INSERT INTO cf_think_submissions (
+        submission_id, idempotency_key, request_id, stream_id, status,
+        messages_json, metadata_json, error_message, created_at,
+        messages_applied_at, started_at, completed_at
+      )
+      VALUES (
+        ${submissionId}, ${options?.idempotencyKey ?? null}, ${requestId},
+        NULL, 'pending', ${messagesJson}, ${metadataJson}, NULL, ${now},
+        NULL, NULL, NULL
+      )
+    `;
+
+    const row = this._readSubmission(submissionId);
+    if (!row) {
+      throw new Error("Failed to persist submission");
+    }
+
+    this._emit("submission:create", {
+      submissionId: row.submission_id,
+      requestId: row.request_id ?? undefined,
+      idempotencyKey: row.idempotency_key ?? undefined
+    });
+    await this._emitSubmissionStatus(row);
+    await this._scheduleSubmissionDrain();
+    this._startSubmissionDrain();
+
+    return {
+      ...this._inspectionFromSubmissionRow(row),
+      accepted: true
+    };
+  }
+
+  private async _scheduleSubmissionDrain(): Promise<void> {
+    await this.schedule(0, "_drainThinkSubmissions", undefined, {
+      idempotent: true
+    });
+  }
+
+  private _startSubmissionDrain(): void {
+    void this.keepAliveWhile(() => this._drainSubmissions()).catch((error) => {
+      console.error("[Think] Failed to drain submissions", error);
+    });
+  }
+
+  async _drainThinkSubmissions(): Promise<void> {
+    await this._drainSubmissions();
+  }
+
+  private async _drainSubmissions(): Promise<void> {
+    this._ensureSubmissionTable();
+    if (this._drainingSubmissions) return;
+    this._drainingSubmissions = true;
+    try {
+      while (true) {
+        const rows = this.sql<ThinkSubmissionRow>`
+          SELECT submission_id, idempotency_key, request_id, stream_id, status,
+                 messages_json, metadata_json, error_message, created_at,
+                 messages_applied_at, started_at, completed_at
+          FROM cf_think_submissions
+          WHERE status = 'pending'
+          ORDER BY created_at ASC, submission_id ASC
+          LIMIT 1
+        `;
+        const row = rows[0];
+        if (!row) break;
+        await this._runSubmission(row);
+      }
+    } finally {
+      this._drainingSubmissions = false;
+    }
+  }
+
+  private async _runSubmission(row: ThinkSubmissionRow): Promise<void> {
+    const requestId = row.request_id ?? row.submission_id;
+    const startedAt = Date.now();
+    this.sql`
+      UPDATE cf_think_submissions
+      SET status = 'running',
+          request_id = ${requestId},
+          started_at = ${startedAt}
+      WHERE submission_id = ${row.submission_id}
+        AND status = 'pending'
+    `;
+
+    const claimed = this._readSubmission(row.submission_id);
+    if (!claimed || claimed.status !== "running") return;
+    await this._emitSubmissionStatus(claimed);
+
+    const controller = new AbortController();
+    this._submissionAbortControllers.set(row.submission_id, controller);
+    try {
+      const messages = this._parseSubmissionMessages(row.messages_json);
+      const result = await this._runProgrammaticMessagesTurn(
+        requestId,
+        messages,
+        {
+          signal: controller.signal,
+          captureProgrammaticStreamError: true,
+          onMessagesApplied: () => {
+            this.sql`
+              UPDATE cf_think_submissions
+              SET messages_applied_at = ${Date.now()}
+              WHERE submission_id = ${row.submission_id}
+                AND status = 'running'
+                AND messages_applied_at IS NULL
+            `;
+          }
+        }
+      );
+      const streamId =
+        this._resumableStream
+          .getAllStreamMetadata()
+          .find((metadata) => metadata.request_id === result.requestId)?.id ??
+        null;
+      const streamError = this._programmaticStreamErrors.get(result.requestId);
+      const finalStatus = this._getSubmissionFinalStatus(
+        result.status,
+        streamError
+      );
+      this.sql`
+        UPDATE cf_think_submissions
+        SET status = ${finalStatus},
+            request_id = ${result.requestId},
+            stream_id = ${streamId},
+            error_message = ${finalStatus === "error" ? (streamError ?? null) : null},
+            completed_at = ${Date.now()}
+        WHERE submission_id = ${row.submission_id}
+          AND status = 'running'
+      `;
+    } catch (error) {
+      this.sql`
+        UPDATE cf_think_submissions
+        SET status = 'error',
+            error_message = ${error instanceof Error ? error.message : String(error)},
+            completed_at = ${Date.now()}
+        WHERE submission_id = ${row.submission_id}
+          AND status = 'running'
+      `;
+    } finally {
+      this._programmaticStreamErrors.delete(requestId);
+      this._submissionAbortControllers.delete(row.submission_id);
+      const updated = this._readSubmission(row.submission_id);
+      if (updated && this._isTerminalSubmissionStatus(updated.status)) {
+        await this._emitSubmissionStatus(updated);
+      }
+    }
+  }
+
+  private _getSubmissionFinalStatus(
+    resultStatus: SaveMessagesResult["status"],
+    streamError: string | undefined
+  ): ThinkSubmissionStatus {
+    return resultStatus === "completed" && streamError ? "error" : resultStatus;
+  }
+
+  private _markPendingSubmissionsSkipped(): ThinkSubmissionRow[] {
+    this._ensureSubmissionTable();
+    const pending = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE status = 'pending'
+    `;
+    this.sql`
+      UPDATE cf_think_submissions
+      SET status = 'skipped',
+          error_message = 'Submission was skipped by turn reset.',
+          completed_at = ${Date.now()}
+      WHERE status = 'pending'
+    `;
+    return pending;
+  }
+
+  private async _emitSkippedSubmissions(
+    skipped: ThinkSubmissionRow[]
+  ): Promise<void> {
+    for (const row of skipped) {
+      const updated = this._readSubmission(row.submission_id);
+      if (updated?.status === "skipped") {
+        await this._emitSubmissionStatus(updated);
+      }
+    }
+  }
+
+  private async _recoverSubmissionsOnStart(): Promise<void> {
+    this._ensureSubmissionTable();
+
+    const running = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE status = 'running'
+    `;
+
+    for (const row of running) {
+      if (row.messages_applied_at === null) {
+        let appliedState: "none" | "partial" | "all";
+        try {
+          appliedState = this._getSubmissionMessagesAppliedState(row);
+        } catch (error) {
+          this.sql`
+            UPDATE cf_think_submissions
+            SET status = 'error',
+                error_message = ${error instanceof Error ? error.message : String(error)},
+                completed_at = ${Date.now()}
+            WHERE submission_id = ${row.submission_id}
+              AND status = 'running'
+          `;
+          const updated = this._readSubmission(row.submission_id);
+          if (updated?.status === "error") {
+            await this._emitSubmissionStatus(updated);
+          }
+          continue;
+        }
+        if (appliedState !== "none") {
+          this.sql`
+            UPDATE cf_think_submissions
+            SET status = 'error',
+                error_message = ${appliedState === "all" ? "Submission was interrupted after messages were applied." : "Submission was interrupted after messages were partially applied."},
+                completed_at = ${Date.now()}
+            WHERE submission_id = ${row.submission_id}
+              AND status = 'running'
+          `;
+          const updated = this._readSubmission(row.submission_id);
+          if (updated?.status === "error") {
+            await this._emitSubmissionStatus(updated);
+          }
+          continue;
+        }
+        this.sql`
+          UPDATE cf_think_submissions
+          SET status = 'pending',
+              started_at = NULL
+          WHERE submission_id = ${row.submission_id}
+            AND status = 'running'
+        `;
+        const updated = this._readSubmission(row.submission_id);
+        if (updated?.status === "pending") {
+          await this._emitSubmissionStatus(updated);
+        }
+        continue;
+      }
+
+      if (
+        row.request_id &&
+        ((this._hasRecoverableChatTurn(row.request_id) &&
+          this._hasFreshRecoverableSubmissionEvidence(row)) ||
+          this._hasScheduledRecoveredContinuation(row.request_id))
+      ) {
+        continue;
+      }
+
+      this.sql`
+        UPDATE cf_think_submissions
+        SET status = 'error',
+            error_message = 'Submission was interrupted after messages were applied.',
+            completed_at = ${Date.now()}
+        WHERE submission_id = ${row.submission_id}
+          AND status = 'running'
+      `;
+      const updated = this._readSubmission(row.submission_id);
+      if (updated?.status === "error") {
+        await this._emitSubmissionStatus(updated);
+      }
+    }
+  }
+
+  private _getSubmissionMessagesAppliedState(
+    row: ThinkSubmissionRow
+  ): "none" | "partial" | "all" {
+    const messages = this._parseSubmissionMessages(row.messages_json);
+    if (messages.length === 0) return "all";
+
+    let applied = 0;
+    for (const message of messages) {
+      if (this.session.getMessage(message.id)) applied++;
+    }
+
+    if (applied === 0) return "none";
+    return applied === messages.length ? "all" : "partial";
+  }
+
+  private _hasRecoverableChatTurn(requestId: string): boolean {
+    const fiberRows = this.sql<{ id: string }>`
+      SELECT id FROM cf_agents_runs
+      WHERE name = ${(this.constructor as typeof Think).CHAT_FIBER_NAME + ":" + requestId}
+      LIMIT 1
+    `;
+    if (fiberRows.length > 0) return true;
+
+    const streamRows = this.sql<{ id: string }>`
+      SELECT id FROM cf_ai_chat_stream_metadata
+      WHERE request_id = ${requestId}
+        AND status = 'streaming'
+      LIMIT 1
+    `;
+    return streamRows.length > 0;
+  }
+
+  private _hasFreshRecoverableSubmissionEvidence(row: ThinkSubmissionRow) {
+    if (!row.request_id) return false;
+    const cutoff =
+      Date.now() - (this.constructor as typeof Think).submissionRecoveryStaleMs;
+
+    const fiberRows = this.sql<{ created_at: number }>`
+      SELECT created_at FROM cf_agents_runs
+      WHERE name = ${(this.constructor as typeof Think).CHAT_FIBER_NAME + ":" + row.request_id}
+      LIMIT 1
+    `;
+    if (fiberRows[0] && fiberRows[0].created_at >= cutoff) return true;
+
+    const streamRows = this.sql<{ created_at: number }>`
+      SELECT created_at FROM cf_ai_chat_stream_metadata
+      WHERE request_id = ${row.request_id}
+        AND status = 'streaming'
+      ORDER BY created_at DESC
+      LIMIT 1
+    `;
+    return streamRows[0] ? streamRows[0].created_at >= cutoff : false;
+  }
+
+  private _hasScheduledRecoveredContinuation(requestId: string): boolean {
+    const rows = this.sql<{ payload: string | null }>`
+      SELECT payload FROM cf_agents_schedules
+      WHERE callback = '_chatRecoveryContinue'
+    `;
+    return rows.some((row) => {
+      if (!row.payload) return false;
+      try {
+        const payload = JSON.parse(row.payload) as unknown;
+        return (
+          payload !== null &&
+          typeof payload === "object" &&
+          "recoveredRequestId" in payload &&
+          (payload as { recoveredRequestId?: unknown }).recoveredRequestId ===
+            requestId
+        );
+      } catch {
+        return false;
+      }
+    });
   }
 
   // ── Programmatic API ───────────────────────────────────────────
@@ -2197,6 +3133,19 @@ export class Think<
     options?: SaveMessagesOptions
   ): Promise<SaveMessagesResult> {
     const requestId = crypto.randomUUID();
+    return this._runProgrammaticMessagesTurn(requestId, messages, options);
+  }
+
+  private async _runProgrammaticMessagesTurn(
+    requestId: string,
+    messages:
+      | UIMessage[]
+      | ((currentMessages: UIMessage[]) => UIMessage[] | Promise<UIMessage[]>),
+    options?: SaveMessagesOptions & {
+      onMessagesApplied?: () => void;
+      captureProgrammaticStreamError?: boolean;
+    }
+  ): Promise<SaveMessagesResult> {
     const clientTools = this._lastClientTools;
     const body = this._lastBody;
     const epoch = this._turnQueue.generation;
@@ -2218,6 +3167,7 @@ export class Think<
         for (const msg of resolved) {
           await this.session.appendMessage(msg);
         }
+        options?.onMessagesApplied?.();
         this._broadcastMessages();
 
         if (this._turnQueue.generation !== epoch) {
@@ -2253,7 +3203,10 @@ export class Think<
             );
 
             if (result) {
-              await this._streamResult(requestId, result, abortSignal);
+              await this._streamResult(requestId, result, abortSignal, {
+                captureProgrammaticStreamError:
+                  options?.captureProgrammaticStreamError
+              });
             }
           };
 
@@ -2560,7 +3513,10 @@ export class Think<
         this._continuation.activeConnectionId !== null &&
         this._continuation.activeConnectionId !== connection.id
       ) {
-        connection.send(JSON.stringify({ type: MSG_STREAM_RESUME_NONE }));
+        sendIfOpen(
+          connection,
+          JSON.stringify({ type: MSG_STREAM_RESUME_NONE })
+        );
       } else {
         this._notifyStreamResuming(connection);
       }
@@ -2570,7 +3526,7 @@ export class Think<
     ) {
       this._continuation.awaitingConnections.set(connection.id, connection);
     } else {
-      connection.send(JSON.stringify({ type: MSG_STREAM_RESUME_NONE }));
+      sendIfOpen(connection, JSON.stringify({ type: MSG_STREAM_RESUME_NONE }));
     }
   }
 
@@ -2598,7 +3554,8 @@ export class Think<
         requestId
       )
     ) {
-      connection.send(
+      sendIfOpen(
+        connection,
         JSON.stringify({
           body: "",
           done: true,
@@ -2847,6 +3804,16 @@ export class Think<
   protected resetTurnState(): void {
     this._turnQueue.reset();
     this._aborts.destroyAll();
+    for (const controller of this._submissionAbortControllers.values()) {
+      controller.abort(new Error("Turn state reset"));
+    }
+    this._submissionAbortControllers.clear();
+    const skippedSubmissions = this._markPendingSubmissionsSkipped();
+    void this.keepAliveWhile(() =>
+      this._emitSkippedSubmissions(skippedSubmissions)
+    ).catch((error) => {
+      console.error("[Think] Failed to skip pending submissions", error);
+    });
     if (this._continuationTimer) {
       clearTimeout(this._continuationTimer);
       this._continuationTimer = null;
@@ -2915,11 +3882,138 @@ export class Think<
     );
   }
 
+  private async _streamResultToRpcCallback(
+    requestId: string,
+    result: StreamableResult,
+    callback: StreamCallback,
+    abortSignal?: AbortSignal
+  ): Promise<void> {
+    const streamId = this._resumableStream.start(requestId);
+    const accumulator = new StreamAccumulator({
+      messageId: crypto.randomUUID()
+    });
+
+    let streamFinalized = false;
+    let assistantMsg: UIMessage | null = null;
+    let aborted = false;
+
+    try {
+      this._insideInferenceLoop = true;
+      let chunksSinceFlush = 0;
+      let hasFlushedContent = false;
+      try {
+        for await (const chunk of result.toUIMessageStream()) {
+          if (abortSignal?.aborted) {
+            aborted = true;
+            break;
+          }
+
+          // RPC callbacks receive serialized UIMessage chunks directly; unlike
+          // the WebSocket protocol, there is no wrapper frame to rewrite for
+          // accumulator actions such as `error`.
+          const streamChunk = chunk as unknown as StreamChunkData;
+          accumulator.applyChunk(streamChunk);
+          const chunkBody = JSON.stringify(chunk);
+          this._resumableStream.storeChunk(streamId, chunkBody);
+          chunksSinceFlush++;
+          if (
+            this._shouldFlushRpcStreamChunk(
+              streamChunk,
+              chunksSinceFlush,
+              hasFlushedContent
+            )
+          ) {
+            this._resumableStream.flushBuffer();
+            chunksSinceFlush = 0;
+            hasFlushedContent = true;
+          }
+          await callback.onEvent(chunkBody);
+        }
+      } finally {
+        this._insideInferenceLoop = false;
+      }
+
+      this._resumableStream.complete(streamId);
+      streamFinalized = true;
+
+      assistantMsg = accumulator.toMessage();
+      this._persistAssistantMessage(assistantMsg);
+
+      if (!aborted) {
+        await callback.onDone();
+        await this._fireResponseHook({
+          message: assistantMsg,
+          requestId,
+          continuation: false,
+          status: "completed"
+        });
+      } else {
+        await this._fireResponseHook({
+          message: assistantMsg,
+          requestId,
+          continuation: false,
+          status: "aborted"
+        });
+      }
+    } catch (error) {
+      if (!streamFinalized) {
+        this._resumableStream.markError(streamId);
+        streamFinalized = true;
+      }
+
+      if (!assistantMsg && accumulator.parts.length > 0) {
+        assistantMsg = accumulator.toMessage();
+        this._persistAssistantMessage(assistantMsg);
+      }
+
+      const wrapped = this.onChatError(error);
+      const errorMessage =
+        wrapped instanceof Error ? wrapped.message : String(wrapped);
+
+      if (assistantMsg) {
+        await this._fireResponseHook({
+          message: assistantMsg,
+          requestId,
+          continuation: false,
+          status: "error",
+          error: errorMessage
+        });
+      }
+
+      if (callback.onError) {
+        await callback.onError(errorMessage);
+      } else {
+        throw wrapped;
+      }
+    }
+  }
+
+  private _shouldFlushRpcStreamChunk(
+    chunk: StreamChunkData,
+    chunksSinceFlush: number,
+    hasFlushedContent: boolean
+  ): boolean {
+    const isRecoverableContent =
+      chunk.type === "text-delta" ||
+      chunk.type === "reasoning-delta" ||
+      chunk.type === "tool-input-available" ||
+      chunk.type === "tool-output-available" ||
+      chunk.type === "tool-output-error";
+
+    return (
+      isRecoverableContent && (!hasFlushedContent || chunksSinceFlush >= 10)
+    );
+  }
+
   private async _streamResult(
     requestId: string,
     result: StreamableResult,
     abortSignal?: AbortSignal,
-    options?: { continuation?: boolean; parentId?: string }
+    options?: {
+      continuation?: boolean;
+      parentId?: string;
+      captureProgrammaticStreamError?: boolean;
+    }
   ) {
     const clearGen = this._turnQueue.generation;
     const streamId = this._resumableStream.start(requestId);
@@ -2989,6 +4083,9 @@ export class Think<
       doneSent = true;
     } catch (error) {
       streamError = error instanceof Error ? error.message : "Stream error";
+      if (options?.captureProgrammaticStreamError) {
+        this._programmaticStreamErrors.set(requestId, streamError);
+      }
       this._resumableStream.markError(streamId);
       this._pendingResumeConnections.clear();
       if (!doneSent) {
@@ -3264,18 +4361,24 @@ export class Think<
     const requestId = ctx.name.slice(chatPrefix.length);
 
     let streamId = "";
+    let streamStatus: "streaming" | "completed" | "error" | undefined;
     if (requestId) {
-      const rows = this.sql<{ id: string }>`
-        SELECT id FROM cf_ai_chat_stream_metadata
+      const rows = this.sql<{
+        id: string;
+        status: "streaming" | "completed" | "error";
+      }>`
+        SELECT id, status FROM cf_ai_chat_stream_metadata
         WHERE request_id = ${requestId}
         ORDER BY created_at DESC LIMIT 1
       `;
       if (rows.length > 0) {
         streamId = rows[0].id;
+        streamStatus = rows[0].status;
       }
     }
     if (!streamId && this._resumableStream.hasActiveStream()) {
       streamId = this._resumableStream.activeStreamId ?? "";
+      streamStatus = "streaming";
     }
 
     const partial = streamId
@@ -3299,7 +4402,10 @@ export class Think<
       this._resumableStream.hasActiveStream() &&
       this._resumableStream.activeStreamId === streamId;
 
-    if (options.persist !== false && streamStillActive) {
+    const streamIsTerminal =
+      streamStatus === "completed" || streamStatus === "error";
+
+    if (options.persist !== false && (streamStillActive || streamIsTerminal)) {
       this._persistOrphanedStream(streamId);
     }
 
@@ -3307,18 +4413,129 @@ export class Think<
       this._resumableStream.complete(streamId);
     }
 
-    if (options.continue !== false) {
+    const canContinue = options.continue !== false && !streamIsTerminal;
+    const hasRunningSubmission = this._hasRunningSubmission(requestId);
+
+    if (streamIsTerminal && hasRunningSubmission) {
+      await this._completeRecoveredSubmission(
+        requestId,
+        streamStatus === "completed" ? "completed" : "error",
+        requestId,
+        streamStatus === "completed"
+          ? null
+          : "Recovered chat stream had already errored."
+      );
+    }
+
+    const recoveredRequestId =
+      canContinue && hasRunningSubmission ? requestId : undefined;
+
+    if (canContinue) {
       const lastLeaf = this.session.getLatestLeaf();
       const targetId = lastLeaf?.role === "assistant" ? lastLeaf.id : undefined;
       await this.schedule(
         0,
         "_chatRecoveryContinue",
-        targetId ? { targetAssistantId: targetId } : undefined,
+        {
+          ...(targetId ? { targetAssistantId: targetId } : {}),
+          ...(recoveredRequestId ? { recoveredRequestId } : {})
+        },
         { idempotent: true }
+      );
+    } else if (options.continue === false && !streamIsTerminal) {
+      await this._markRecoveredSubmissionInterrupted(
+        requestId,
+        "Submission was interrupted and chat recovery was disabled."
       );
     }
 
     return true;
+  }
+
+  private _hasRunningSubmission(requestId: string): boolean {
+    return this._readRunningSubmissionByRequestId(requestId) !== null;
+  }
+
+  private _readRunningSubmissionByRequestId(
+    requestId: string
+  ): ThinkSubmissionRow | null {
+    this._ensureSubmissionTable();
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE request_id = ${requestId}
+        AND status = 'running'
+      LIMIT 1
+    `;
+    return rows[0] ?? null;
+  }
+
+  private async _markRecoveredSubmissionInterrupted(
+    requestId: string,
+    message: string
+  ): Promise<void> {
+    this._ensureSubmissionTable();
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE request_id = ${requestId}
+        AND status = 'running'
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (!row) return;
+    this.sql`
+      UPDATE cf_think_submissions
+      SET status = 'error',
+          error_message = ${message},
+          completed_at = ${Date.now()}
+      WHERE submission_id = ${row.submission_id}
+        AND status = 'running'
+    `;
+    const updated = this._readSubmission(row.submission_id);
+    if (updated) await this._emitSubmissionStatus(updated);
+  }
+
+  private async _completeRecoveredSubmission(
+    originalRequestId: string,
+    status: ThinkSubmissionStatus,
+    requestId: string | null,
+    errorMessage: string | null
+  ): Promise<void> {
+    this._ensureSubmissionTable();
+    const completedAt = Date.now();
+    const streamId = requestId
+      ? (this._resumableStream
+          .getAllStreamMetadata()
+          .find((metadata) => metadata.request_id === requestId)?.id ?? null)
+      : null;
+    this.sql`
+      UPDATE cf_think_submissions
+      SET status = ${status},
+          request_id = COALESCE(${requestId}, request_id),
+          stream_id = COALESCE(${streamId}, stream_id),
+          error_message = ${errorMessage},
+          completed_at = ${completedAt}
+      WHERE request_id = ${originalRequestId}
+        AND status = 'running'
+    `;
+    const rows = this.sql<ThinkSubmissionRow>`
+      SELECT submission_id, idempotency_key, request_id, stream_id, status,
+             messages_json, metadata_json, error_message, created_at,
+             messages_applied_at, started_at, completed_at
+      FROM cf_think_submissions
+      WHERE request_id = COALESCE(${requestId}, ${originalRequestId})
+      ORDER BY completed_at DESC
+      LIMIT 1
+    `;
+    const updated = rows[0];
+    if (updated && this._isTerminalSubmissionStatus(updated.status)) {
+      await this._emitSubmissionStatus(updated);
+    }
   }
 
   protected async onChatRecovery(
@@ -3329,22 +4546,83 @@ export class Think<
 
   async _chatRecoveryContinue(data?: {
     targetAssistantId?: string;
+    recoveredRequestId?: string;
   }): Promise<void> {
-    const ready = await this.waitUntilStable({ timeout: 10_000 });
-    if (!ready) {
-      console.warn(
-        "[Think] _chatRecoveryContinue timed out waiting for stable state, skipping continuation"
+    const recoveredSubmission = data?.recoveredRequestId
+      ? this._readRunningSubmissionByRequestId(data.recoveredRequestId)
+      : null;
+    if (data?.recoveredRequestId && !recoveredSubmission) {
+      return;
+    }
+
+    const controller = recoveredSubmission ? new AbortController() : null;
+    if (recoveredSubmission && controller) {
+      this._submissionAbortControllers.set(
+        recoveredSubmission.submission_id,
+        controller
       );
-      return;
     }
 
-    const targetId = data?.targetAssistantId;
-    const lastLeaf = this.session.getLatestLeaf();
-    if (targetId && lastLeaf?.id !== targetId) {
-      return;
-    }
+    try {
+      const ready = await this.waitUntilStable({ timeout: 10_000 });
+      if (!ready) {
+        console.warn(
+          "[Think] _chatRecoveryContinue timed out waiting for stable state, skipping continuation"
+        );
+        if (data?.recoveredRequestId) {
+          await this._completeRecoveredSubmission(
+            data.recoveredRequestId,
+            "error",
+            null,
+            "Recovered chat continuation timed out waiting for stable state."
+          );
+        }
+        return;
+      }
 
-    await this.continueLastTurn();
+      const targetId = data?.targetAssistantId;
+      const lastLeaf = this.session.getLatestLeaf();
+      if (targetId && lastLeaf?.id !== targetId) {
+        if (data?.recoveredRequestId) {
+          await this._completeRecoveredSubmission(
+            data.recoveredRequestId,
+            "error",
+            null,
+            "Recovered chat continuation was skipped because the conversation changed."
+          );
+        }
+        return;
+      }
+
+      const result = await this.continueLastTurn(
+        undefined,
+        controller ? { signal: controller.signal } : undefined
+      );
+      if (data?.recoveredRequestId) {
+        await this._completeRecoveredSubmission(
+          data.recoveredRequestId,
+          result.status,
+          result.requestId || null,
+          result.status === "completed" ? null : `Recovery ${result.status}.`
+        );
+      }
+    } catch (error) {
+      if (data?.recoveredRequestId) {
+        await this._completeRecoveredSubmission(
+          data.recoveredRequestId,
+          "error",
+          null,
+          error instanceof Error ? error.message : String(error)
+        );
+      }
+      throw error;
+    } finally {
+      if (recoveredSubmission) {
+        this._submissionAbortControllers.delete(
+          recoveredSubmission.submission_id
+        );
+      }
+    }
   }
 
   private _getPartialStreamText(streamId: string): {
@@ -3543,13 +4821,16 @@ export class Think<
 
   private _notifyStreamResuming(connection: Connection): void {
     if (!this._resumableStream.hasActiveStream()) return;
-    this._pendingResumeConnections.add(connection.id);
-    connection.send(
+    const sent = sendIfOpen(
+      connection,
       JSON.stringify({
         type: MSG_STREAM_RESUMING,
         id: this._resumableStream.activeRequestId
       })
     );
+    if (sent) {
+      this._pendingResumeConnections.add(connection.id);
+    }
   }
 
   private _persistOrphanedStream(streamId: string): void {

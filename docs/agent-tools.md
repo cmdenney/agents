@@ -12,6 +12,12 @@ use server-side tools. Browser-provided client tools are not available during an
 agent-tool turn unless you model that interaction as server-side state or a
 separate parent-mediated workflow.
 
+For Think children, prefer agent tools when the parent model or workflow
+delegates work and you want retained child runs, event replay, abort bridging,
+and UI drill-in. Use raw `subAgent(...).chat()` only for lower-level streaming
+RPC where your code owns forwarding, cancellation, and replay policy. For the
+full comparison, see [Choosing a turn API](./think/index.md#choosing-a-turn-api).
+
 ## Use an Agent as an AI SDK tool
 
 Use `agentTool()` when the parent model should decide when to call the helper.
@@ -90,6 +96,30 @@ The generated tool calls `this.runAgentTool(ChildAgent, ...)`, streams
 `agent-tool-event` frames on the parent WebSocket, and returns the child
 summary to the parent model. If the run fails, aborts, or is interrupted, the
 tool returns a structured failure instead of an empty success value.
+
+For `Think` children that do workflow-style work without user-facing assistant
+text, override `getAgentToolOutput()` and, if needed, `getAgentToolSummary()`.
+Assistant text remains the default summary when present, but a Think agent-tool
+run can complete successfully without emitting text chunks.
+Persist any structured output before the child turn finishes, because
+`getAgentToolOutput()` is read as soon as `saveMessages()` resolves. Keep
+`getAgentToolSummary()` concise for display; the full structured value is stored
+separately as the tool output.
+
+```ts
+export class Extractor extends Think<Env> {
+  protected override getAgentToolOutput(runId: string) {
+    const rows = this.sql<{ result_json: string }>`
+      SELECT result_json FROM extraction_runs WHERE id = ${runId}
+    `;
+    return rows[0] ? JSON.parse(rows[0].result_json) : undefined;
+  }
+
+  protected override getAgentToolSummary(_runId: string, output: unknown) {
+    return output ? "Extraction complete" : "";
+  }
+}
+```
 
 ## Run an Agent tool imperatively
 

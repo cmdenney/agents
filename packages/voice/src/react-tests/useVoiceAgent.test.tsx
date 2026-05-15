@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, cleanup } from "vitest-browser-react";
 import { useEffect, act } from "react";
+import { PartySocket } from "partysocket";
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -14,6 +15,14 @@ function sleep(ms: number) {
 // --- Mock plumbing ---
 
 // The mock PartySocket instance (set synchronously during construction)
+type MockPartySocketOptions = {
+  party?: string;
+  room?: string;
+  host?: string;
+  prefix?: string;
+  query?: Record<string, string | null | undefined>;
+};
+
 let socketInstance: {
   readyState: number;
   send: ReturnType<typeof vi.fn>;
@@ -27,9 +36,10 @@ let socketInstance: {
 let socketSend: ReturnType<typeof vi.fn>;
 let socketReadyState: number;
 let socketClose: ReturnType<typeof vi.fn>;
+let socketOptions: MockPartySocketOptions | null = null;
 
 vi.mock("partysocket", () => ({
-  PartySocket: vi.fn(function () {
+  PartySocket: vi.fn(function (options: MockPartySocketOptions) {
     const instance = {
       get readyState() {
         return socketReadyState;
@@ -42,6 +52,7 @@ vi.mock("partysocket", () => ({
       onmessage: null as ((event: MessageEvent) => void) | null
     };
     socketInstance = instance;
+    socketOptions = options;
     queueMicrotask(() => {
       instance.onopen?.();
     });
@@ -228,6 +239,7 @@ beforeEach(() => {
   socketClose = vi.fn();
   socketReadyState = WebSocket.OPEN;
   socketInstance = null;
+  socketOptions = null;
   setupAudioMocks();
 });
 
@@ -297,6 +309,179 @@ describe("useVoiceAgent", () => {
           container.querySelector('[data-testid="error"]')?.textContent
         ).toBe("Connection lost. Reconnecting...");
       });
+    });
+
+    it("should not construct or connect a client when disabled", async () => {
+      const { container, getResult } = await renderHook({ enabled: false });
+
+      expect(vi.mocked(PartySocket)).not.toHaveBeenCalled();
+      expect(socketInstance).toBeNull();
+      expect(
+        container.querySelector('[data-testid="status"]')?.textContent
+      ).toBe("idle");
+      expect(
+        container.querySelector('[data-testid="connected"]')?.textContent
+      ).toBe("false");
+
+      await act(async () => {
+        await getResult().startCall();
+      });
+      act(() => {
+        getResult().endCall();
+        getResult().toggleMute();
+        getResult().sendText("hello");
+        getResult().sendJSON({ type: "app_message" });
+      });
+
+      expect(socketSend).not.toHaveBeenCalled();
+    });
+
+    it("should connect when enabled flips false to true without firing onReconnect", async () => {
+      const onReconnect = vi.fn();
+      let latestResult: UseVoiceAgentReturn | null = null;
+      const onResult = vi.fn((r: UseVoiceAgentReturn) => {
+        latestResult = r;
+      });
+      const getLatestResult = () => {
+        if (!latestResult) throw new Error("Hook has not rendered yet");
+        return latestResult;
+      };
+
+      const screen = await render(
+        <TestVoiceComponent
+          options={{ agent: "voice-agent", enabled: false, onReconnect }}
+          onResult={onResult}
+        />
+      );
+      await sleep(10);
+
+      expect(vi.mocked(PartySocket)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        screen.rerender(
+          <TestVoiceComponent
+            options={{ agent: "voice-agent", enabled: true, onReconnect }}
+            onResult={onResult}
+          />
+        );
+        await sleep(10);
+      });
+
+      expect(vi.mocked(PartySocket)).toHaveBeenCalledTimes(1);
+      expect(onReconnect).not.toHaveBeenCalled();
+      await vi.waitFor(() => {
+        expect(getLatestResult().connected).toBe(true);
+      });
+    });
+
+    it("should connect with the latest query when enabled flips false to true", async () => {
+      const screen = await render(
+        <TestVoiceComponent
+          options={{
+            agent: "voice-agent",
+            enabled: false,
+            query: { capability: undefined }
+          }}
+          onResult={vi.fn()}
+        />
+      );
+      await sleep(10);
+
+      expect(vi.mocked(PartySocket)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        screen.rerender(
+          <TestVoiceComponent
+            options={{
+              agent: "voice-agent",
+              enabled: true,
+              query: { capability: "ready-token" }
+            }}
+            onResult={vi.fn()}
+          />
+        );
+        await sleep(10);
+      });
+
+      expect(vi.mocked(PartySocket)).toHaveBeenCalledTimes(1);
+      expect(socketOptions?.query).toEqual({ capability: "ready-token" });
+    });
+
+    it("should fire onReconnect when connection identity changes while enabled", async () => {
+      const onReconnect = vi.fn();
+      const screen = await render(
+        <TestVoiceComponent
+          options={{ agent: "voice-agent", name: "first", onReconnect }}
+          onResult={vi.fn()}
+        />
+      );
+      await sleep(10);
+
+      expect(vi.mocked(PartySocket)).toHaveBeenCalledTimes(1);
+      expect(onReconnect).not.toHaveBeenCalled();
+
+      await act(async () => {
+        screen.rerender(
+          <TestVoiceComponent
+            options={{ agent: "voice-agent", name: "second", onReconnect }}
+            onResult={vi.fn()}
+          />
+        );
+        await sleep(10);
+      });
+
+      expect(socketClose).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(PartySocket)).toHaveBeenCalledTimes(2);
+      expect(socketOptions?.room).toBe("second");
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("should disconnect and reset state when enabled flips true to false", async () => {
+      let latestResult: UseVoiceAgentReturn | null = null;
+      const onResult = vi.fn((r: UseVoiceAgentReturn) => {
+        latestResult = r;
+      });
+      const getLatestResult = () => {
+        if (!latestResult) throw new Error("Hook has not rendered yet");
+        return latestResult;
+      };
+
+      const screen = await render(
+        <TestVoiceComponent
+          options={{ agent: "voice-agent" }}
+          onResult={onResult}
+        />
+      );
+      await sleep(10);
+
+      await vi.waitFor(() => {
+        expect(getLatestResult().connected).toBe(true);
+      });
+
+      act(() => {
+        fireJSON({ type: "status", status: "listening" });
+        fireJSON({ type: "transcript", role: "user", text: "hello" });
+      });
+
+      await vi.waitFor(() => {
+        expect(getLatestResult().status).toBe("listening");
+        expect(getLatestResult().transcript).toHaveLength(1);
+      });
+
+      await act(async () => {
+        screen.rerender(
+          <TestVoiceComponent
+            options={{ agent: "voice-agent", enabled: false }}
+            onResult={onResult}
+          />
+        );
+        await sleep(10);
+      });
+
+      expect(socketClose).toHaveBeenCalledTimes(1);
+      expect(getLatestResult().status).toBe("idle");
+      expect(getLatestResult().transcript).toHaveLength(0);
+      expect(getLatestResult().connected).toBe(false);
     });
   });
 
